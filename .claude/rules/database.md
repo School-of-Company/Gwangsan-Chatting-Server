@@ -1,23 +1,21 @@
 ---
+description: Database changes — never edit a committed migration, follow the project's migration and naming patterns, and reference other services by ID without foreign keys.
 paths:
-  - "**/db/migration/**/*.sql"
-  - "**/*Entity.java"
-  - "**/*Repository.java"
+  - "**/db/migration/**"
+  - "**/migrations/**"
+  - "**/*{Entity,Repository,entity,repository}.{kt,java,ts}"
+  - "**/{entity,entities,repository,repositories}/**"
+  - "**/*.schema.ts"
 ---
 
-# Database Rules
+# Database
 
-- Never modify committed Flyway migration files (`V{n}__*.sql`). Add a new version file instead.
-- All table names require the `tb_` prefix.
-  - Index: `idx_tb_{table}_{column}`
-  - Unique key: `uq_tb_{table}_{column}`
-  - FK constraint: `fk_tb_{table}_{target}`
-- Never add real FK constraints across services. Reference another service's ID via a column `COMMENT` indicating the source.
-  ```sql
-  -- correct
-  team_id BIGINT NOT NULL COMMENT 'cowork-team의 tb_teams.id'
-  ```
-- Flyway migration file naming: `V{n}__{snake_case_description}.sql` (e.g. `V2__add_github_id.sql`)
-- MongoDB services (`cowork-chat`, `cowork-voice`) do not use Flyway. Manage schema definitions in each service's `schema/` directory.
-- Do not remove or transform the `_id` field from Mongoose documents sent to the client.
-- Set `versionKey: false` in the schema to exclude the `__v` key.
+- Do not edit a migration that is already committed. Add a new one.
+- Name a new migration with the pattern the existing migrations use, and give it the next version in that
+  service.
+- Name new tables and constraints with the pattern the existing schema uses. Do not rename existing
+  tables to match a new pattern.
+- A reference to another service's data is a scalar ID without a database foreign key. Record the source
+  service, table and column in the column comment.
+
+Adapted from team-cowork/cowork-server (MIT).
