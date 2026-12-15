@@ -25,6 +25,10 @@ describe('ChatService image metadata', () => {
       return Promise.resolve(true);
     }),
     get: jest.fn((key: string) => Promise.resolve(store.get(key) ?? null)),
+    set: jest.fn((key: string, value: string) => {
+      store.set(key, value);
+      return Promise.resolve();
+    }),
     del: jest.fn((key: string) => {
       store.delete(key);
       return Promise.resolve();
@@ -240,6 +244,26 @@ describe('ChatService image metadata', () => {
       await service.sendMessage(message, 9, 'sender', 'Bearer t');
 
       expect(publish).toHaveBeenCalledTimes(5);
+    });
+
+    it('rejects a resend while the first is publishing, so a failed first is not lost', async () => {
+      let failFirst!: (error: Error) => void;
+      publish.mockImplementationOnce(
+        () => new Promise((_, reject) => (failFirst = reject)),
+      );
+      const first = service.sendMessage(retry, 9, 'sender', 'Bearer t');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(publish).toHaveBeenCalledTimes(1);
+
+      await expect(
+        service.sendMessage(retry, 9, 'sender', 'Bearer t'),
+      ).rejects.toThrow('이전 전송을 처리 중입니다');
+
+      failFirst(new Error('redis down'));
+      await expect(first).rejects.toThrow('redis down');
+      const resent = await service.sendMessage(retry, 9, 'sender', 'Bearer t');
+      expect(resent.duplicate).toBe(false);
+      expect(publish).toHaveBeenCalledTimes(2);
     });
 
     it('lets a resend publish after the first publication failed', async () => {

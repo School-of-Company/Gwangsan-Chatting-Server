@@ -16,6 +16,8 @@ import { MessageType } from './dto/message-type.enum';
 const SPRING_REQUEST_TIMEOUT_MS = 5000;
 // 앱의 재전송·재연결 큐는 길어야 수 분이지만, 늦게 깨어난 기기를 위해 넉넉히 둔다.
 const DEDUP_TTL_SECONDS = 60 * 60 * 24;
+// 발행이 끝나기 전 키 값. 이때 온 재전송에 성공을 주면 첫 발행이 실패할 경우 메시지가 사라진다.
+const DEDUP_PENDING = 'PENDING';
 
 interface ChatRoomSummary {
   roomId: number;
@@ -207,22 +209,25 @@ export class ChatService {
       dedupKey &&
       !(await this.redisService.setIfAbsent(
         dedupKey,
-        JSON.stringify(response),
+        DEDUP_PENDING,
         DEDUP_TTL_SECONDS,
       ))
     ) {
       const stored = await this.redisService.get(dedupKey);
-      // stored 가 없으면 원본 발행이 실패해 키가 지워진 것이므로 새 메시지로 처리한다.
-      if (stored) {
-        LoggingUtil.log(
-          'ChatService',
-          `중복 재전송 무시: roomId=${message.roomId}`,
+      // 처리 중이거나 방금 실패해 키가 지워졌으면 앱이 다시 보내도록 오류로 돌려준다.
+      if (!stored || stored === DEDUP_PENDING) {
+        throw new WsException(
+          '이전 전송을 처리 중입니다. 잠시 후 다시 시도해 주세요.',
         );
-        return {
-          response: JSON.parse(stored) as ChatMessageResponseDto,
-          duplicate: true,
-        };
       }
+      LoggingUtil.log(
+        'ChatService',
+        `중복 재전송 무시: roomId=${message.roomId}`,
+      );
+      return {
+        response: JSON.parse(stored) as ChatMessageResponseDto,
+        duplicate: true,
+      };
     }
 
     try {
@@ -241,8 +246,6 @@ export class ChatService {
         'ChatService',
         `메시지 스트림 발행 성공: roomId=${message.roomId}`,
       );
-
-      return { response, duplicate: false };
     } catch (error) {
       LoggingUtil.error(
         'ChatService',
@@ -263,5 +266,19 @@ export class ChatService {
       }
       throw error;
     }
+
+    if (dedupKey) {
+      // 이미 발행됐으므로 실패해도 전송은 성공으로 둔다. 키가 PENDING 으로 남으면 재전송만 오류를 받는다.
+      await this.redisService
+        .set(dedupKey, JSON.stringify(response), DEDUP_TTL_SECONDS)
+        .catch((setError: unknown) =>
+          LoggingUtil.error(
+            'ChatService',
+            `중복 방지 응답 저장 실패: roomId=${message.roomId}`,
+            setError,
+          ),
+        );
+    }
+    return { response, duplicate: false };
   }
 }
