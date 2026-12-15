@@ -215,10 +215,13 @@ describe('ChatGateway', () => {
 
     it('정상 전송이면 토큰을 넘기고 방에 브로드캐스트한다', async () => {
       mockChatService.sendMessage.mockResolvedValue({
-        roomId: 42,
-        content: '안녕',
-        messageType: MessageType.TEXT,
-        createdAt: new Date(),
+        response: {
+          roomId: 42,
+          content: '안녕',
+          messageType: MessageType.TEXT,
+          createdAt: new Date(),
+        },
+        duplicate: false,
       });
       const client = makeClient();
       const server = makeServer();
@@ -234,6 +237,26 @@ describe('ChatGateway', () => {
       );
       expect(client.to).toHaveBeenCalledWith('roomId=42');
       expect(server.in).toHaveBeenCalledWith('roomId=42');
+    });
+
+    it('재전송이면 보낸 본인에게만 echo 하고 방에는 다시 보내지 않는다', async () => {
+      const response = { messageId: '1', roomId: 42, clientMessageId: 't-1' };
+      mockChatService.sendMessage.mockResolvedValue({
+        response,
+        duplicate: true,
+      });
+      const client = makeClient();
+      const server = makeServer();
+      gateway.server = server as never;
+
+      await gateway.handleMessage(message as never, client as never);
+
+      expect(client.emit).toHaveBeenCalledWith('receiveMessage', {
+        ...response,
+        isMine: true,
+      });
+      expect(client.to).not.toHaveBeenCalled();
+      expect(server.in).not.toHaveBeenCalled();
     });
   });
 });
