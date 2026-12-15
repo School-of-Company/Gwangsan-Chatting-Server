@@ -5,6 +5,7 @@ import { ChatService } from './chat.service';
 import { ChatMessageRequest } from './dto/chat-message-request.dto';
 import { MessageType } from './dto/message-type.enum';
 import { RedisStreamPublisher } from '../redis/redis-stream.publisher';
+import { RedisService } from '../redis/redis.service';
 
 describe('ChatService image metadata', () => {
   let server: Server;
@@ -16,6 +17,23 @@ describe('ChatService image metadata', () => {
   let requestUrl: string | undefined;
   let authorization: string | undefined;
   const publish = jest.fn().mockResolvedValue('1-0');
+  const store = new Map<string, string>();
+  const redis = {
+    setIfAbsent: jest.fn((key: string, value: string) => {
+      if (store.has(key)) return Promise.resolve(false);
+      store.set(key, value);
+      return Promise.resolve(true);
+    }),
+    get: jest.fn((key: string) => Promise.resolve(store.get(key) ?? null)),
+    set: jest.fn((key: string, value: string) => {
+      store.set(key, value);
+      return Promise.resolve();
+    }),
+    del: jest.fn((key: string) => {
+      store.delete(key);
+      return Promise.resolve();
+    }),
+  };
   const originalUrl = process.env.SPRING_SERVER_URL;
   const images = [
     { imageId: 12, imageUrl: 'https://images.test/twelve.png' },
@@ -50,6 +68,7 @@ describe('ChatService image metadata', () => {
       providers: [
         ChatService,
         { provide: RedisStreamPublisher, useValue: { publish } },
+        { provide: RedisService, useValue: redis },
       ],
     }).compile();
     service = module.get(ChatService);
@@ -57,6 +76,7 @@ describe('ChatService image metadata', () => {
 
   beforeEach(() => {
     publish.mockClear();
+    store.clear();
     status = 200;
     stall = false;
     requestCount = 0;
@@ -71,7 +91,7 @@ describe('ChatService image metadata', () => {
   });
 
   it('returns authoritative images in request order and preserves stream IDs', async () => {
-    const response = await service.sendMessage(
+    const { response } = await service.sendMessage(
       message,
       9,
       'sender',
@@ -95,13 +115,14 @@ describe('ChatService image metadata', () => {
   it('restores request order when metadata arrives in another order', async () => {
     body = { images: [images[1], images[0], images[2]] };
     expect(
-      (await service.sendMessage(message, 9, 'sender', 'Bearer test')).images,
+      (await service.sendMessage(message, 9, 'sender', 'Bearer test')).response
+        .images,
     ).toEqual(images);
   });
 
   it('keeps TEXT images null and makes the legacy request without imageIds', async () => {
     body = undefined;
-    const response = await service.sendMessage(
+    const { response } = await service.sendMessage(
       {
         ...message,
         messageType: MessageType.TEXT,
@@ -185,7 +206,8 @@ describe('ChatService image metadata', () => {
       return Promise.resolve('1-0');
     });
     expect(
-      (await service.sendMessage(message, 9, 'sender', 'Bearer test')).images,
+      (await service.sendMessage(message, 9, 'sender', 'Bearer test')).response
+        .images,
     ).toEqual(images);
     expect(requestCount).toBe(1);
   });
@@ -197,6 +219,77 @@ describe('ChatService image metadata', () => {
     ).rejects.toThrow('Redis acknowledgement lost');
     expect(requestCount).toBe(1);
     expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  describe('clientMessageId', () => {
+    const retry = { ...message, clientMessageId: 'temp-1' };
+
+    it('returns the first message for a resend without publishing again', async () => {
+      const first = await service.sendMessage(retry, 9, 'sender', 'Bearer t');
+      const second = await service.sendMessage(retry, 9, 'sender', 'Bearer t');
+
+      expect(first.duplicate).toBe(false);
+      expect(first.response.clientMessageId).toBe('temp-1');
+      expect(second.duplicate).toBe(true);
+      expect(second.response.messageId).toBe(first.response.messageId);
+      expect(second.response.images).toEqual(images);
+      expect(publish).toHaveBeenCalledTimes(1);
+    });
+
+    it('treats other senders, rooms and missing IDs as new messages', async () => {
+      await service.sendMessage(retry, 9, 'sender', 'Bearer t');
+      await service.sendMessage(retry, 10, 'other', 'Bearer t');
+      await service.sendMessage({ ...retry, roomId: 43 }, 9, 'sender', 'B');
+      await service.sendMessage(message, 9, 'sender', 'Bearer t');
+      await service.sendMessage(message, 9, 'sender', 'Bearer t');
+
+      expect(publish).toHaveBeenCalledTimes(5);
+    });
+
+    it('rejects a resend while the first is publishing, so a failed first is not lost', async () => {
+      let failFirst!: (error: Error) => void;
+      publish.mockImplementationOnce(
+        () => new Promise((_, reject) => (failFirst = reject)),
+      );
+      const first = service.sendMessage(retry, 9, 'sender', 'Bearer t');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(publish).toHaveBeenCalledTimes(1);
+
+      await expect(
+        service.sendMessage(retry, 9, 'sender', 'Bearer t'),
+      ).rejects.toThrow('이전 전송을 처리 중입니다');
+
+      failFirst(new Error('redis down'));
+      await expect(first).rejects.toThrow('redis down');
+      const resent = await service.sendMessage(retry, 9, 'sender', 'Bearer t');
+      expect(resent.duplicate).toBe(false);
+      expect(publish).toHaveBeenCalledTimes(2);
+    });
+
+    it('lets a resend publish after the first publication failed', async () => {
+      publish.mockRejectedValueOnce(new Error('redis down'));
+      await expect(
+        service.sendMessage(retry, 9, 'sender', 'Bearer t'),
+      ).rejects.toThrow('redis down');
+
+      const resent = await service.sendMessage(retry, 9, 'sender', 'Bearer t');
+
+      expect(resent.duplicate).toBe(false);
+      expect(publish).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['', 'x'.repeat(101), 123])(
+      'rejects invalid clientMessageId %j',
+      async (clientMessageId) => {
+        const request = Object.assign(new ChatMessageRequest(), message, {
+          clientMessageId,
+        });
+        const errors = await validate(request);
+        expect(
+          errors.some((error) => error.property === 'clientMessageId'),
+        ).toBe(true);
+      },
+    );
   });
 
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(

@@ -11,6 +11,7 @@ export interface ChatMessageResponseParams {
   senderNickname: string;
   senderId: number;
   checked: boolean;
+  clientMessageId: string | null;
 }
 
 export class ChatMessageResponseDto {
@@ -23,6 +24,7 @@ export class ChatMessageResponseDto {
   public readonly senderNickname: string;
   public readonly senderId: number;
   public readonly checked: boolean;
+  public readonly clientMessageId: string | null;
 
   constructor(params: ChatMessageResponseParams) {
     this.messageId = params.messageId;
@@ -34,5 +36,6 @@ export class ChatMessageResponseDto {
     this.senderNickname = params.senderNickname;
     this.senderId = params.senderId;
     this.checked = params.checked;
+    this.clientMessageId = params.clientMessageId;
   }
 }

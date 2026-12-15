@@ -13,6 +13,15 @@ export class RedisService {
     await this.client.set(key, value, 'EX', ttlSeconds);
   }
 
+  /** 키가 없을 때만 저장한다. 저장했으면 true. */
+  async setIfAbsent(
+    key: string,
+    value: string,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    return (await this.client.set(key, value, 'EX', ttlSeconds, 'NX')) === 'OK';
+  }
+
   async exists(key: string): Promise<boolean> {
     return (await this.client.exists(key)) > 0;
   }

@@ -197,7 +197,7 @@ export class ChatGateway
     );
     try {
       const { memberId, nickname, token } = client.data as ClientData;
-      const response = await this.chatService.sendMessage(
+      const { response, duplicate } = await this.chatService.sendMessage(
         message,
         memberId,
         nickname,
@@ -207,6 +207,10 @@ export class ChatGateway
       const roomKey = `roomId=${message.roomId}`;
 
       client.emit('receiveMessage', { ...response, isMine: true });
+      // 재전송이면 방에는 이미 나갔으므로 보낸 본인에게만 다시 echo 한다.
+      if (duplicate) {
+        return;
+      }
       client.to(roomKey).emit('receiveMessage', { ...response, isMine: false });
 
       this.server.in(roomKey).emit('updateRoomList', {
