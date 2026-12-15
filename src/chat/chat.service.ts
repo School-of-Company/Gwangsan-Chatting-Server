@@ -7,15 +7,24 @@ import { ChatMessageRequest } from './dto/chat-message-request.dto';
 import { ChatMessageResponseDto } from './dto/chat-message-response.dto';
 import { LoggingUtil } from '../common/logging.util';
 import { RedisStreamPublisher } from '../redis/redis-stream.publisher';
+import { RedisService } from '../redis/redis.service';
 import { ChatStreamMessageDto } from '../redis/dto/chat-stream-message.dto';
 import { generateSnowflakeId } from '../common/snowflake.util';
 import { ChatImageResponse } from './dto/chat-image-response.dto';
 import { MessageType } from './dto/message-type.enum';
 
 const SPRING_REQUEST_TIMEOUT_MS = 5000;
+// 앱의 재전송·재연결 큐는 길어야 수 분이지만, 늦게 깨어난 기기를 위해 넉넉히 둔다.
+const DEDUP_TTL_SECONDS = 60 * 60 * 24;
 
 interface ChatRoomSummary {
   roomId: number;
+}
+
+export interface SendMessageResult {
+  response: ChatMessageResponseDto;
+  /** 같은 clientMessageId로 이미 받은 메시지라 새로 발행하지 않았다. */
+  duplicate: boolean;
 }
 
 @Injectable()
@@ -26,7 +35,10 @@ export class ChatService {
     httpsAgent: new HttpsAgent({ keepAlive: true }),
   });
 
-  constructor(private readonly redisStreamPublisher: RedisStreamPublisher) {}
+  constructor(
+    private readonly redisStreamPublisher: RedisStreamPublisher,
+    private readonly redisService: RedisService,
+  ) {}
 
   /**
    * 접속한 회원이 참여 중인 채팅방 id 목록.
@@ -165,7 +177,7 @@ export class ChatService {
     memberId: number,
     nickname: string,
     token: string,
-  ): Promise<ChatMessageResponseDto> {
+  ): Promise<SendMessageResult> {
     const images = await this.assertSendable(
       message.roomId,
       token,
@@ -185,7 +197,33 @@ export class ChatService {
       senderNickname: nickname,
       senderId: memberId,
       checked: false,
+      clientMessageId: message.clientMessageId ?? null,
     });
+
+    const dedupKey = message.clientMessageId
+      ? `chat:dedup:${message.roomId}:${memberId}:${message.clientMessageId}`
+      : null;
+    if (
+      dedupKey &&
+      !(await this.redisService.setIfAbsent(
+        dedupKey,
+        JSON.stringify(response),
+        DEDUP_TTL_SECONDS,
+      ))
+    ) {
+      const stored = await this.redisService.get(dedupKey);
+      // stored 가 없으면 원본 발행이 실패해 키가 지워진 것이므로 새 메시지로 처리한다.
+      if (stored) {
+        LoggingUtil.log(
+          'ChatService',
+          `중복 재전송 무시: roomId=${message.roomId}`,
+        );
+        return {
+          response: JSON.parse(stored) as ChatMessageResponseDto,
+          duplicate: true,
+        };
+      }
+    }
 
     try {
       const payload = ChatStreamMessageDto.from(
@@ -204,13 +242,25 @@ export class ChatService {
         `메시지 스트림 발행 성공: roomId=${message.roomId}`,
       );
 
-      return response;
+      return { response, duplicate: false };
     } catch (error) {
       LoggingUtil.error(
         'ChatService',
         `메시지 스트림 발행 실패: roomId=${message.roomId}`,
         error,
       );
+      // 키를 남기면 재전송이 저장되지 않은 메시지를 성공으로 돌려받아 메시지가 사라진다.
+      if (dedupKey) {
+        await this.redisService
+          .del(dedupKey)
+          .catch((delError: unknown) =>
+            LoggingUtil.error(
+              'ChatService',
+              `중복 방지 키 삭제 실패: roomId=${message.roomId}`,
+              delError,
+            ),
+          );
+      }
       throw error;
     }
   }
