@@ -1,4 +1,9 @@
-import { UseInterceptors, UsePipes, ValidationPipe } from '@nestjs/common';
+import {
+  BeforeApplicationShutdown,
+  UseInterceptors,
+  UsePipes,
+  ValidationPipe,
+} from '@nestjs/common';
 import {
   ConnectedSocket,
   MessageBody,
@@ -10,6 +15,7 @@ import {
   WebSocketServer,
   WsException,
 } from '@nestjs/websockets';
+import axios from 'axios';
 import { Namespace, Socket } from 'socket.io';
 import { ChatService } from './chat.service';
 import { AuthService } from '../auth/auth.service';
@@ -25,6 +31,12 @@ import {
   traceSocketEvent,
 } from '../telemetry/socket-event';
 
+const ROOM_JOIN_MAX_ATTEMPTS = 3;
+const ROOM_JOIN_RETRY_DELAY_MS = 200;
+export const DRAIN_BATCH_SIZE = 50;
+export const DRAIN_BATCH_INTERVAL_MS = 200;
+export const DRAIN_MAX_DURATION_MS = 10_000;
+
 interface ClientData {
   memberId: number;
   nickname: string;
@@ -35,9 +47,16 @@ interface ClientData {
 @UseInterceptors(SocketEventInterceptor)
 @WebSocketGateway({ cors: true, namespace: '/api/chat' })
 export class ChatGateway
-  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
+  implements
+    OnGatewayInit,
+    OnGatewayConnection,
+    OnGatewayDisconnect,
+    BeforeApplicationShutdown
 {
   @WebSocketServer() server: Namespace;
+
+  private isDraining = false;
+  private readonly inFlightMessages = new Set<Promise<void>>();
 
   constructor(
     private readonly chatService: ChatService,
@@ -51,31 +70,67 @@ export class ChatGateway
     this.chatNotificationService.setServer(server);
     this.metrics.trackConnections(() => server.sockets.size);
     server.use((socket, next) => {
-      const token = String(socket.handshake.auth.token ?? '');
-      if (!token) {
-        next(new Error('토큰을 찾을 수 없습니다'));
-        return;
-      }
-      this.authService
-        .validateToken(token)
-        .then((memberInfo) => {
-          (socket.data as ClientData).memberId = memberInfo.memberId;
-          (socket.data as ClientData).nickname = memberInfo.nickname;
-          (socket.data as ClientData).token = token;
-          next();
-        })
-        .catch((error: unknown) => {
-          next(error instanceof Error ? error : new Error('인증 실패'));
-        });
+      void this.authenticateAndJoinRooms(socket, next);
     });
     LoggingUtil.log('ChatGateway', '서버 초기화 완료');
   }
 
-  handleConnection(client: Socket): void {
-    const { memberId, token } = client.data as ClientData;
-    if (memberId !== undefined && memberId !== null) {
-      void client.join(`memberId=${memberId}`);
+  private async authenticateAndJoinRooms(
+    socket: Socket,
+    next: (err?: Error) => void,
+  ): Promise<void> {
+    if (this.isDraining) {
+      // 종료 중 새 연결을 거부(next(err))하면 socket.io v4 클라이언트가 자동 재연결하지 않으므로 연결을 끊는다.
+      socket.conn.close();
+      next();
+      return;
     }
+
+    const token = String(socket.handshake.auth.token ?? '');
+    if (!token) {
+      next(new Error('토큰을 찾을 수 없습니다'));
+      return;
+    }
+
+    let memberInfo: { memberId: number; nickname: string };
+    try {
+      memberInfo = await this.authService.validateToken(token);
+    } catch (error: unknown) {
+      next(error instanceof Error ? error : new Error('인증 실패'));
+      return;
+    }
+
+    if (this.isDraining || socket.conn.readyState !== 'open') {
+      socket.conn.close();
+      next();
+      return;
+    }
+
+    (socket.data as ClientData).memberId = memberInfo.memberId;
+    (socket.data as ClientData).nickname = memberInfo.nickname;
+    (socket.data as ClientData).token = token;
+
+    try {
+      const joined = await traceSocketEvent(this.metrics, 'connect', () =>
+        this.joinMyRooms(socket, memberInfo.memberId, token),
+      );
+      if (!joined || this.isDraining || socket.conn.readyState !== 'open') {
+        socket.conn.close();
+      }
+      next();
+    } catch (error: unknown) {
+      LoggingUtil.error(
+        'ChatGateway',
+        `참여 방 자동 join 실패: clientId=${socket.id}`,
+        error,
+      );
+      // socket.io v4는 미들웨어 거부(next(err)) 시 자동 재연결하지 않으므로 연결을 끊어 백오프 재연결을 유도한다.
+      socket.conn.close();
+      next();
+    }
+  }
+
+  handleConnection(client: Socket): void {
     // 처리기가 없는 이벤트는 Nest 가 조용히 버리므로 여기서만 집계한다.
     client.onAny((event: unknown) => {
       if (toEventLabel(event) === 'other') {
@@ -83,43 +138,118 @@ export class ChatGateway
       }
     });
     LoggingUtil.log('ChatGateway', `클라이언트 연결 성공: ${client.id}`);
-    void traceSocketEvent(this.metrics, 'connect', () =>
-      this.joinMyRooms(client, token),
-    );
   }
 
   /**
    * 참여 중인 모든 방에 자동 join 한다.
    *
-   * 메시지와 방 목록 갱신은 `roomId=` 룸으로만 발행되므로, 채팅방 화면에 들어가지
-   * 않은 사용자도 받으려면 연결 시점에 join 되어 있어야 한다. 재연결 이후 복구도
-   * 이 경로로 이루어진다. 클라이언트의 `joinRoom` 은 새로 만든 방을 위해 그대로 둔다.
+   * 연결 수락 전(미들웨어)에 실행되어 클라이언트가 connect 를 받는 시점에는 이미
+   * 모든 방에 들어가 있다. 클라이언트의 `joinRoom` 은 새로 만든 방을 위해 그대로 둔다.
    */
-  private async joinMyRooms(client: Socket, token: string): Promise<void> {
-    if (!token) {
+  private async joinMyRooms(
+    socket: Socket,
+    memberId: number,
+    token: string,
+  ): Promise<boolean> {
+    const roomIds = await this.fetchJoinedRoomIdsWithRetry(socket, token);
+    if (this.isDraining || socket.conn.readyState !== 'open') {
+      return false;
+    }
+    if (memberId !== undefined && memberId !== null) {
+      await socket.join(`memberId=${memberId}`);
+    }
+    for (const roomId of roomIds) {
+      await socket.join(`roomId=${roomId}`);
+    }
+    LoggingUtil.log(
+      'ChatGateway',
+      `참여 방 자동 join: clientId=${socket.id}, count=${roomIds.length}`,
+    );
+    return true;
+  }
+
+  private async fetchJoinedRoomIdsWithRetry(
+    socket: Socket,
+    token: string,
+  ): Promise<number[]> {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= ROOM_JOIN_MAX_ATTEMPTS; attempt++) {
+      try {
+        return await this.chatService.fetchJoinedRoomIds(token);
+      } catch (error) {
+        lastError = error;
+        if (
+          attempt === ROOM_JOIN_MAX_ATTEMPTS ||
+          this.isNonRetryableRoomIdsError(error) ||
+          this.isDraining ||
+          socket.conn.readyState !== 'open'
+        ) {
+          throw error;
+        }
+        await this.delay(ROOM_JOIN_RETRY_DELAY_MS * attempt);
+        if (this.isDraining || socket.conn.readyState !== 'open') {
+          throw error;
+        }
+      }
+    }
+    throw lastError;
+  }
+
+  private isNonRetryableRoomIdsError(error: unknown): boolean {
+    if (!axios.isAxiosError(error)) {
+      return false;
+    }
+    const status = error.response?.status;
+    return status !== undefined && status >= 400 && status < 500;
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async beforeApplicationShutdown(): Promise<void> {
+    this.isDraining = true;
+    await this.drainConnections();
+    if (this.inFlightMessages.size > 0) {
+      await Promise.allSettled(this.inFlightMessages);
+    }
+  }
+
+  async drainConnections(
+    batchSize = DRAIN_BATCH_SIZE,
+    intervalMs = DRAIN_BATCH_INTERVAL_MS,
+    maxDurationMs = DRAIN_MAX_DURATION_MS,
+  ): Promise<void> {
+    if (!this.server) {
       return;
     }
-    try {
-      const roomIds = await this.chatService.fetchJoinedRoomIds(token);
-      if (!client.connected) {
-        return;
-      }
-      for (const roomId of roomIds) {
-        void client.join(`roomId=${roomId}`);
-      }
-      LoggingUtil.log(
-        'ChatGateway',
-        `참여 방 자동 join: clientId=${client.id}, count=${roomIds.length}`,
-      );
-    } catch (error) {
-      markSocketEventFailed(error);
-      // 조회 실패해도 연결은 유지한다. 클라이언트가 joinRoom 을 보내면 종전대로 동작한다.
-      LoggingUtil.error(
-        'ChatGateway',
-        `참여 방 자동 join 실패: clientId=${client.id}`,
-        error,
-      );
+    const sockets = Array.from(this.server.sockets.values());
+    if (sockets.length === 0) {
+      return;
     }
+    const maxBatches =
+      intervalMs > 0
+        ? Math.max(1, Math.floor(maxDurationMs / intervalMs) + 1)
+        : 1;
+    const effectiveBatchSize = Math.max(
+      batchSize,
+      Math.ceil(sockets.length / maxBatches),
+    );
+    LoggingUtil.log(
+      'ChatGateway',
+      `소켓 드레인 시작: total=${sockets.length}, batchSize=${effectiveBatchSize}, intervalMs=${intervalMs}`,
+    );
+    for (let i = 0; i < sockets.length; i += effectiveBatchSize) {
+      const batch = sockets.slice(i, i + effectiveBatchSize);
+      for (const socket of batch) {
+        // disconnect() 는 io server disconnect 를 보내 자동 재연결을 막으므로 전송만 끊는다.
+        socket.conn.close();
+      }
+      if (i + effectiveBatchSize < sockets.length) {
+        await this.delay(intervalMs);
+      }
+    }
+    LoggingUtil.log('ChatGateway', '소켓 드레인 완료');
   }
 
   handleDisconnect(client: Socket) {
@@ -178,6 +308,19 @@ export class ChatGateway
   async handleMessage(
     @MessageBody() message: ChatMessageRequest,
     @ConnectedSocket() client: Socket,
+  ): Promise<void> {
+    const task = this.processSendMessage(message, client);
+    this.inFlightMessages.add(task);
+    try {
+      await task;
+    } finally {
+      this.inFlightMessages.delete(task);
+    }
+  }
+
+  private async processSendMessage(
+    message: ChatMessageRequest,
+    client: Socket,
   ): Promise<void> {
     this.assertAuthenticated(client);
 

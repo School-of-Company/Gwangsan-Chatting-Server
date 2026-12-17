@@ -1,4 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { createServer } from 'node:http';
+import { AddressInfo } from 'node:net';
+import { AxiosError } from 'axios';
+import { Server as IoServer } from 'socket.io';
+import { io as ioClient, Socket as ClientSocket } from 'socket.io-client';
 import { ChatGateway } from './chat.gateway';
 import { ChatService } from './chat.service';
 import { AuthService } from '../auth/auth.service';
@@ -90,50 +95,192 @@ describe('ChatGateway', () => {
     });
   });
 
-  describe('handleConnection', () => {
-    const makeClient = () => ({
-      id: 'socket-1',
-      connected: true,
-      data: { memberId: 9, nickname: '테스터', token: 'Bearer t' },
-      join: jest.fn(),
-      onAny: jest.fn(),
+  describe('afterInit 미들웨어 (연결 전 방 자동 join)', () => {
+    type Middleware = (socket: never, next: (err?: Error) => void) => void;
+
+    const initMiddleware = (): Middleware => {
+      let registered!: Middleware;
+      const server = {
+        sockets: new Map(),
+        use: jest.fn((fn: Middleware) => {
+          registered = fn;
+        }),
+      };
+      gateway.afterInit(server as never);
+      return registered;
+    };
+
+    const makeHandshakeSocket = (token = 'Bearer t') => {
+      const conn = {
+        readyState: 'open',
+        close: jest.fn(() => {
+          conn.readyState = 'closed';
+        }),
+      };
+      return {
+        id: 'socket-1',
+        handshake: { auth: { token } },
+        data: {} as Record<string, unknown>,
+        conn,
+        join: jest.fn().mockResolvedValue(undefined),
+      };
+    };
+
+    const runMiddleware = (middleware: Middleware, socket: unknown) =>
+      new Promise<Error | undefined>((resolve) => {
+        middleware(socket as never, (err?: Error) => resolve(err));
+      });
+
+    beforeEach(() => {
+      mockAuthService.validateToken.mockResolvedValue({
+        memberId: 9,
+        nickname: '테스터',
+      });
     });
 
-    // join 이 handleConnection 안에서 비동기로 일어나므로 마이크로태스크를 비운다.
-    const flush = () => new Promise((resolve) => setImmediate(resolve));
-
-    it('참여 중인 모든 방에 자동으로 join 한다', async () => {
+    it('connect(next) 이전에 참여 중인 모든 방에 join 을 마친다', async () => {
+      const middleware = initMiddleware();
+      const order: string[] = [];
       mockChatService.fetchJoinedRoomIds.mockResolvedValue([3, 7]);
-      const client = makeClient();
+      const socket = makeHandshakeSocket();
+      socket.join.mockImplementation((room: string) => {
+        order.push(`join:${room}`);
+        return Promise.resolve();
+      });
 
-      gateway.handleConnection(client as never);
-      await flush();
+      const err = await new Promise<Error | undefined>((resolve) => {
+        middleware(socket as never, (nextErr?: Error) => {
+          order.push('next');
+          resolve(nextErr);
+        });
+      });
 
+      expect(err).toBeUndefined();
       expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledWith(
         'Bearer t',
       );
-      expect(client.join).toHaveBeenCalledWith('memberId=9');
-      expect(client.join).toHaveBeenCalledWith('roomId=3');
-      expect(client.join).toHaveBeenCalledWith('roomId=7');
+      expect(order).toEqual([
+        'join:memberId=9',
+        'join:roomId=3',
+        'join:roomId=7',
+        'next',
+      ]);
+      expect(socket.conn.close).not.toHaveBeenCalled();
+      expect(await eventCount('connect', 'success')).toBe(1);
     });
 
-    it('방 목록 조회에 실패해도 연결을 유지한다', async () => {
+    it('방 ID 조회가 일시 실패하면 재시도해 성공시킨다', async () => {
+      const middleware = initMiddleware();
+      mockChatService.fetchJoinedRoomIds
+        .mockRejectedValueOnce(new Error('temporary 503'))
+        .mockRejectedValueOnce(new Error('temporary timeout'))
+        .mockResolvedValueOnce([11]);
+      const socket = makeHandshakeSocket();
+
+      const err = await runMiddleware(middleware, socket);
+
+      expect(err).toBeUndefined();
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(3);
+      expect(socket.join).toHaveBeenCalledWith('roomId=11');
+      expect(socket.conn.close).not.toHaveBeenCalled();
+      expect(await eventCount('connect', 'success')).toBe(1);
+    });
+
+    it('재시도 끝에도 조회가 실패하면 next(err) 대신 전송을 끊어 자동 재연결하게 한다', async () => {
+      const middleware = initMiddleware();
       mockChatService.fetchJoinedRoomIds.mockRejectedValue(
         new Error('spring down'),
       );
-      const client = makeClient();
+      const socket = makeHandshakeSocket();
 
-      gateway.handleConnection(client as never);
-      await flush();
+      const err = await runMiddleware(middleware, socket);
 
-      expect(client.join).toHaveBeenCalledWith('memberId=9');
-      expect(client.join).toHaveBeenCalledTimes(1);
+      expect(err).toBeUndefined();
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(3);
+      expect(socket.join).not.toHaveBeenCalled();
+      expect(socket.conn.close).toHaveBeenCalledTimes(1);
       expect(await eventCount('connect', 'error')).toBe(1);
     });
 
-    it('처리기가 없는 이벤트는 other/ignored 로만 집계한다', () => {
-      const client = makeClient();
-      mockChatService.fetchJoinedRoomIds.mockResolvedValue([]);
+    it('4xx 오류는 재시도하지 않고 즉시 전송을 끊는다', async () => {
+      const middleware = initMiddleware();
+      const err401 = new AxiosError(
+        'Unauthorized',
+        'ERR_BAD_REQUEST',
+        undefined,
+        undefined,
+        {
+          status: 401,
+          statusText: 'Unauthorized',
+          headers: {},
+          config: {} as never,
+          data: {},
+        },
+      );
+      mockChatService.fetchJoinedRoomIds.mockRejectedValue(err401);
+      const socket = makeHandshakeSocket();
+
+      const err = await runMiddleware(middleware, socket);
+
+      expect(err).toBeUndefined();
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(1);
+      expect(socket.conn.close).toHaveBeenCalledTimes(1);
+      expect(await eventCount('connect', 'error')).toBe(1);
+    });
+
+    it('조회 도중 연결이 끊기면 방에 join 하지 않는다', async () => {
+      const middleware = initMiddleware();
+      const socket = makeHandshakeSocket();
+      mockChatService.fetchJoinedRoomIds.mockImplementation(() => {
+        socket.conn.readyState = 'closed';
+        return Promise.resolve([3]);
+      });
+
+      const err = await runMiddleware(middleware, socket);
+
+      expect(err).toBeUndefined();
+      expect(socket.join).not.toHaveBeenCalled();
+    });
+
+    it('토큰이 없거나 인증 실패면 next(err) 로 연결을 거부한다', async () => {
+      const middleware = initMiddleware();
+
+      const noTokenErr = await runMiddleware(
+        middleware,
+        makeHandshakeSocket(''),
+      );
+      expect(noTokenErr).toBeInstanceOf(Error);
+
+      mockAuthService.validateToken.mockRejectedValueOnce(
+        new Error('유효하지 않은 토큰'),
+      );
+      const invalidErr = await runMiddleware(
+        middleware,
+        makeHandshakeSocket('bad'),
+      );
+      expect(invalidErr?.message).toBe('유효하지 않은 토큰');
+    });
+
+    it('종료(드레인) 중 들어온 새 연결은 전송을 끊어 막는다', async () => {
+      const middleware = initMiddleware();
+      await gateway.beforeApplicationShutdown();
+      const socket = makeHandshakeSocket();
+
+      const err = await runMiddleware(middleware, socket);
+
+      expect(err).toBeUndefined();
+      expect(socket.conn.close).toHaveBeenCalledTimes(1);
+      expect(mockAuthService.validateToken).not.toHaveBeenCalled();
+      expect(mockChatService.fetchJoinedRoomIds).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('handleConnection / handleDisconnect / handleJoinRoom', () => {
+    it('처리기가 없는 이벤트는 other/ignored 로만 집계한다', async () => {
+      const client = {
+        id: 'socket-1',
+        onAny: jest.fn(),
+      };
 
       gateway.handleConnection(client as never);
       const listener = (client.onAny.mock.calls as unknown[][])[0][0] as (
@@ -142,7 +289,7 @@ describe('ChatGateway', () => {
       listener('room:12345');
       listener('sendMessage');
 
-      return eventCount('other', 'ignored').then((v) => expect(v).toBe(1));
+      expect(await eventCount('other', 'ignored')).toBe(1);
     });
 
     it('연결 해제를 집계한다', async () => {
@@ -150,17 +297,221 @@ describe('ChatGateway', () => {
       expect(await eventCount('disconnect', 'success')).toBe(1);
     });
 
-    it('조회 도중 연결이 끊기면 join 하지 않는다', async () => {
-      mockChatService.fetchJoinedRoomIds.mockImplementation(() => {
-        client.connected = false;
-        return Promise.resolve([3]);
+    it('joinRoom 은 방 ID 목록에 포함된 방만 입장시킨다', async () => {
+      mockChatService.fetchJoinedRoomIds.mockResolvedValue([10, 20]);
+      const client = {
+        id: 'socket-1',
+        data: { memberId: 9, nickname: '테스터', token: 'Bearer t' },
+        join: jest.fn().mockResolvedValue(undefined),
+      };
+
+      await gateway.handleJoinRoom(20, client as never);
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledWith(
+        'Bearer t',
+      );
+      expect(client.join).toHaveBeenCalledWith('roomId=20');
+
+      await expect(gateway.handleJoinRoom(99, client as never)).rejects.toThrow(
+        WsException,
+      );
+    });
+  });
+
+  describe('종료 드레인 (beforeApplicationShutdown / drainConnections)', () => {
+    it('기존 연결을 배치와 간격으로 나눠 전송만 끊는다', async () => {
+      const closedAt: number[] = [];
+      const sockets = new Map<string, unknown>();
+      for (let i = 0; i < 5; i++) {
+        sockets.set(`s-${i}`, {
+          id: `s-${i}`,
+          disconnect: jest.fn(),
+          conn: {
+            close: jest.fn(() => closedAt.push(Date.now())),
+          },
+        });
+      }
+      gateway.server = { sockets } as never;
+
+      await gateway.drainConnections(2, 30, 5000);
+
+      for (const socket of sockets.values() as Iterable<{
+        disconnect: jest.Mock;
+        conn: { close: jest.Mock };
+      }>) {
+        expect(socket.conn.close).toHaveBeenCalledTimes(1);
+        expect(socket.disconnect).not.toHaveBeenCalled();
+      }
+      // 5개 소켓을 2개씩 3배치(간격 2회 × 30ms)로 끊는다.
+      expect(closedAt).toHaveLength(5);
+      expect(closedAt[2] - closedAt[0]).toBeGreaterThanOrEqual(20);
+      expect(closedAt[4] - closedAt[2]).toBeGreaterThanOrEqual(20);
+    });
+
+    it('연결이 많아도 최대 드레인 시간 안에 끝나도록 배치 크기를 키운다', async () => {
+      const sockets = new Map<string, unknown>();
+      for (let i = 0; i < 12; i++) {
+        sockets.set(`s-${i}`, {
+          id: `s-${i}`,
+          conn: { close: jest.fn() },
+        });
+      }
+      gateway.server = { sockets } as never;
+
+      const started = Date.now();
+      // intervalMs=20, maxDurationMs=40 -> maxBatches=3 -> effectiveBatchSize=4 (2회 대기 = ~40ms)
+      await gateway.drainConnections(2, 20, 40);
+      const elapsed = Date.now() - started;
+
+      for (const socket of sockets.values() as Iterable<{
+        conn: { close: jest.Mock };
+      }>) {
+        expect(socket.conn.close).toHaveBeenCalledTimes(1);
+      }
+      expect(elapsed).toBeLessThan(150);
+    });
+
+    it('진행 중인 sendMessage 가 끝날 때까지 beforeApplicationShutdown 이 기다린다', async () => {
+      let resolveSend!: () => void;
+      mockChatService.sendMessage.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveSend = () =>
+              resolve({
+                response: {
+                  roomId: 42,
+                  content: '안녕',
+                  messageType: MessageType.TEXT,
+                  createdAt: new Date(),
+                },
+                duplicate: false,
+              });
+          }),
+      );
+      gateway.server = {
+        sockets: new Map(),
+        in: jest.fn().mockReturnValue({ emit: jest.fn() }),
+      } as never;
+      const client = {
+        id: 'socket-1',
+        data: { memberId: 9, nickname: '테스터', token: 'Bearer t' },
+        emit: jest.fn(),
+        to: jest.fn().mockReturnValue({ emit: jest.fn() }),
+      };
+
+      const sendPromise = gateway.handleMessage(
+        { roomId: 42, content: '안녕', messageType: MessageType.TEXT } as never,
+        client as never,
+      );
+      let shutdownDone = false;
+      const shutdownPromise = gateway.beforeApplicationShutdown().then(() => {
+        shutdownDone = true;
       });
-      const client = makeClient();
 
-      gateway.handleConnection(client as never);
-      await flush();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(shutdownDone).toBe(false);
 
-      expect(client.join).not.toHaveBeenCalledWith('roomId=3');
+      resolveSend();
+      await Promise.all([sendPromise, shutdownPromise]);
+      expect(shutdownDone).toBe(true);
+    });
+  });
+
+  describe('Socket.IO 실제 핸드셰이크 및 자동 재연결 검증', () => {
+    let httpServer: ReturnType<typeof createServer>;
+    let ioServer: IoServer;
+    let port: number;
+    const clients: ClientSocket[] = [];
+
+    beforeEach(async () => {
+      mockAuthService.validateToken.mockResolvedValue({
+        memberId: 9,
+        nickname: '테스터',
+      });
+      httpServer = createServer();
+      ioServer = new IoServer(httpServer, { cors: { origin: '*' } });
+      const nsp = ioServer.of('/api/chat');
+      gateway.afterInit(nsp);
+      nsp.on('connection', (socket) => gateway.handleConnection(socket));
+      await new Promise<void>((resolve) =>
+        httpServer.listen(0, '127.0.0.1', resolve),
+      );
+      port = (httpServer.address() as AddressInfo).port;
+    });
+
+    afterEach(async () => {
+      for (const c of clients) c.disconnect();
+      clients.length = 0;
+      await new Promise<void>(
+        (resolve) => void ioServer.close(() => resolve()),
+      );
+    });
+
+    it('connect 이벤트 시점에 이미 방에 들어가 있어 직후 브로드캐스트를 놓치지 않는다', async () => {
+      mockChatService.fetchJoinedRoomIds.mockResolvedValue([42]);
+
+      const received = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), 3000);
+        const client = ioClient(`http://127.0.0.1:${port}/api/chat`, {
+          auth: { token: 'Bearer ok' },
+          transports: ['websocket'],
+          reconnection: false,
+        });
+        clients.push(client);
+        client.on('receiveMessage', (payload: { content: string }) => {
+          clearTimeout(timer);
+          resolve(payload.content);
+        });
+        client.on('connect', () => {
+          ioServer
+            .of('/api/chat')
+            .to('roomId=42')
+            .emit('receiveMessage', { content: 'connect 직후 메시지' });
+        });
+        client.on('connect_error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+      expect(received).toBe('connect 직후 메시지');
+    });
+
+    it('방 ID 조회가 모두 실패해 전송이 끊기면 클라이언트가 자동으로 재연결한다', async () => {
+      // 첫 연결 시도(3회 재시도)는 모두 실패, 다음 자동 재연결 시도에서 성공
+      mockChatService.fetchJoinedRoomIds
+        .mockRejectedValueOnce(new Error('down 1'))
+        .mockRejectedValueOnce(new Error('down 2'))
+        .mockRejectedValueOnce(new Error('down 3'))
+        .mockResolvedValue([42]);
+
+      let connectErrors = 0;
+      const connected = await new Promise<boolean>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('reconnect timeout')),
+          5000,
+        );
+        const client = ioClient(`http://127.0.0.1:${port}/api/chat`, {
+          auth: { token: 'Bearer ok' },
+          transports: ['websocket'],
+          reconnection: true,
+          reconnectionDelay: 50,
+          reconnectionDelayMax: 100,
+        });
+        clients.push(client);
+        client.on('connect_error', () => {
+          connectErrors += 1;
+        });
+        client.on('connect', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+
+      expect(connected).toBe(true);
+      expect(connectErrors).toBe(0);
+      expect(
+        mockChatService.fetchJoinedRoomIds.mock.calls.length,
+      ).toBeGreaterThanOrEqual(4);
     });
   });
 
