@@ -4,7 +4,8 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { JsonNestLogger } from './common/logging.util';
 
-const SHUTDOWN_TIMEOUT_MS = 5000;
+// 소켓 드레인(최대 10초) + 진행 중 메시지 처리 + Redis 종료 여유.
+const SHUTDOWN_TIMEOUT_MS = 15_000;
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
