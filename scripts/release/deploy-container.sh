@@ -20,6 +20,7 @@ fi
 : "${ENV_FILE:=/home/ubuntu/.env-chat}"
 : "${HEALTH_PATH:=/api/health/check}"
 : "${HEALTH_TIMEOUT_SECONDS:=120}"
+: "${STOP_TIMEOUT_SECONDS:=15}"
 : "${OBS_NETWORK=gwangsan-observability}"  # 명시적 빈 값(OBS_NETWORK=)이면 관측 네트워크 연결 생략
 : "${OBS_ALIAS:=gwangsan-chat}"
 : "${IMAGE_REPOSITORY:=gwangsan-chat}"
@@ -67,7 +68,7 @@ recover() {
           && "$(label_of "$holder")" == "${run_label#*=}" ]]; then new_id=$holder; fi
     if [[ -n "$new_id" ]] && exists "$new_id"; then
       if [[ "$mode" == rollback ]]; then
-        docker stop "$new_id" >/dev/null
+        docker stop -t "$STOP_TIMEOUT_SECONDS" "$new_id" >/dev/null
         [[ "$(id_of "$CONTAINER_NAME")" == "$new_id" ]] && docker rename "$new_id" "$previous"
       else
         docker logs --tail 50 "$new_id" >&2
@@ -147,7 +148,7 @@ deploy() {
     old_id=$(id_of "$CONTAINER_NAME")
     if exists "$previous"; then docker rm -f "$previous" >/dev/null; fi
     state=stopping
-    docker stop "$old_id" >/dev/null
+    docker stop -t "$STOP_TIMEOUT_SECONDS" "$old_id" >/dev/null
     docker rename "$old_id" "$previous"
     log "kept previous $(docker container inspect -f '{{.Config.Image}}' "$old_id") as $previous"
   fi
@@ -177,7 +178,7 @@ rollback() {
     old_id=$(id_of "$CONTAINER_NAME")
     if exists "${CONTAINER_NAME}-rolledback"; then docker rm -f "${CONTAINER_NAME}-rolledback" >/dev/null; fi
     state=stopping
-    docker stop "$old_id" >/dev/null
+    docker stop -t "$STOP_TIMEOUT_SECONDS" "$old_id" >/dev/null
     docker rename "$old_id" "${CONTAINER_NAME}-rolledback"
   fi
   state=swapped

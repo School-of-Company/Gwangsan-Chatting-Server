@@ -302,4 +302,57 @@ describe('ChatService image metadata', () => {
       expect(errors.some((error) => error.property === 'imageIds')).toBe(true);
     },
   );
+
+  describe('fetchJoinedRoomIds', () => {
+    it('GET /api/chat/rooms/ids 를 호출하고 유효한 방 ID 배열을 반환한다', async () => {
+      body = [3, 7, 0, -1, 1.5, '9', null, 42];
+
+      const result = await service.fetchJoinedRoomIds('Bearer room-token');
+
+      expect(requestUrl).toBe('/api/chat/rooms/ids');
+      expect(authorization).toBe('Bearer room-token');
+      expect(result).toEqual([3, 7, 42]);
+    });
+
+    it('참여 방이 없으면 빈 배열을 반환한다', async () => {
+      body = [];
+
+      const result = await service.fetchJoinedRoomIds('Bearer empty-token');
+
+      expect(requestUrl).toBe('/api/chat/rooms/ids');
+      expect(result).toEqual([]);
+    });
+
+    it.each([null, {}, 'not-an-array'])(
+      '배열이 아닌 응답(%j)이면 오류를 던진다',
+      async (invalidBody) => {
+        body = invalidBody;
+
+        await expect(
+          service.fetchJoinedRoomIds('Bearer bad-body'),
+        ).rejects.toThrow('참여 중인 채팅방 ID 목록 형식이 올바르지 않습니다.');
+      },
+    );
+
+    it('Spring 500 응답 시 폴백 없이 실패한다', async () => {
+      status = 500;
+      body = { message: 'internal error' };
+
+      await expect(
+        service.fetchJoinedRoomIds('Bearer err-token'),
+      ).rejects.toThrow();
+      expect(requestCount).toBe(1);
+      expect(requestUrl).toBe('/api/chat/rooms/ids');
+    });
+
+    it('지정한 시도별 타임아웃(timeoutMs) 안에 응답이 없으면 실패한다', async () => {
+      stall = true;
+      const started = Date.now();
+
+      await expect(
+        service.fetchJoinedRoomIds('Bearer slow-token', 150),
+      ).rejects.toThrow();
+      expect(Date.now() - started).toBeLessThan(1_000);
+    });
+  });
 });
