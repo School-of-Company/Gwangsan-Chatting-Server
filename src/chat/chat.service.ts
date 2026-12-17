@@ -44,7 +44,10 @@ export class ChatService {
    * 연결 시점(미들웨어) 자동 join 과 joinRoom 검증에 사용한다.
    * 방 목록 전체 대신 id 배열만 반환하는 경량 엔드포인트(/api/chat/rooms/ids)를 호출한다.
    */
-  async fetchJoinedRoomIds(token: string): Promise<number[]> {
+  async fetchJoinedRoomIds(
+    token: string,
+    timeoutMs: number = SPRING_REQUEST_TIMEOUT_MS,
+  ): Promise<number[]> {
     const springUrl = process.env.SPRING_SERVER_URL;
     if (!springUrl) {
       throw new Error('SPRING_SERVER_URL이 설정되지 않았습니다.');
@@ -54,6 +57,7 @@ export class ChatService {
       `${springUrl}/api/chat/rooms/ids`,
       {
         headers: { Authorization: token },
+        timeout: timeoutMs,
       },
     );
 

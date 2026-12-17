@@ -344,5 +344,15 @@ describe('ChatService image metadata', () => {
       expect(requestCount).toBe(1);
       expect(requestUrl).toBe('/api/chat/rooms/ids');
     });
+
+    it('지정한 시도별 타임아웃(timeoutMs) 안에 응답이 없으면 실패한다', async () => {
+      stall = true;
+      const started = Date.now();
+
+      await expect(
+        service.fetchJoinedRoomIds('Bearer slow-token', 150),
+      ).rejects.toThrow();
+      expect(Date.now() - started).toBeLessThan(1_000);
+    });
   });
 });
