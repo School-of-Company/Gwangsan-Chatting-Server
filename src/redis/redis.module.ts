@@ -32,7 +32,7 @@ import { LoggingUtil } from '../common/logging.util';
 export class RedisModule implements OnApplicationShutdown {
   constructor(@Inject('REDIS_CLIENT') private readonly client: Redis) {}
 
-  // beforeApplicationShutdown(소켓 드레인)과 dispose(서버 종료)가 끝난 뒤 Redis 를 닫는다.
+  // beforeApplicationShutdown(소켓 종료·진행 중 메시지 대기)과 dispose(서버 종료)가 끝난 뒤 Redis 를 닫는다.
   async onApplicationShutdown(): Promise<void> {
     await this.client
       .quit()

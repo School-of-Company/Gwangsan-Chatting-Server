@@ -20,7 +20,7 @@ fi
 : "${ENV_FILE:=/home/ubuntu/.env-chat}"
 : "${HEALTH_PATH:=/api/health/check}"
 : "${HEALTH_TIMEOUT_SECONDS:=120}"
-: "${STOP_TIMEOUT_SECONDS:=30}"
+: "${STOP_TIMEOUT_SECONDS:=15}"
 : "${OBS_NETWORK=gwangsan-observability}"  # 명시적 빈 값(OBS_NETWORK=)이면 관측 네트워크 연결 생략
 : "${OBS_ALIAS:=gwangsan-chat}"
 : "${IMAGE_REPOSITORY:=gwangsan-chat}"
