@@ -6,7 +6,10 @@ import { Agent as HttpsAgent } from 'https';
 import { ChatMessageRequest } from './dto/chat-message-request.dto';
 import { ChatMessageResponseDto } from './dto/chat-message-response.dto';
 import { LoggingUtil } from '../common/logging.util';
-import { RedisStreamPublisher } from '../redis/redis-stream.publisher';
+import {
+  chatStreamKey,
+  RedisStreamPublisher,
+} from '../redis/redis-stream.publisher';
 import { RedisService } from '../redis/redis.service';
 import { ChatStreamMessageDto } from '../redis/dto/chat-stream-message.dto';
 import { generateSnowflakeId } from '../common/snowflake.util';
@@ -188,7 +191,7 @@ export class ChatService {
       message.messageType === MessageType.IMAGE ? message.imageIds : undefined,
     );
 
-    const streamKey = `chat:room:${message.roomId}:messages`;
+    const streamKey = chatStreamKey(message.roomId);
     const messageId = generateSnowflakeId();
     const createdAt = new Date();
     const response = new ChatMessageResponseDto({

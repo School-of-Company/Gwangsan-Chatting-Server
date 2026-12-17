@@ -8,6 +8,7 @@ import * as request from 'supertest';
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import { AppModule } from '../src/app.module';
 import { ChatGateway } from '../src/chat/chat.gateway';
+import { chatStreamKey } from '../src/redis/redis-stream.publisher';
 
 const SECRET = 'local-message-events-secret';
 const JWT_SECRET = 'local-message-events-jwt';
@@ -535,7 +536,7 @@ describe('Saved chat events over HTTP and Socket.IO', () => {
     async ({ messageType, content, imageIds, images }) => {
       const own = nextEvent(actor, 'receiveMessage');
       const peer = nextEvent(other, 'receiveMessage');
-      const before = await redis.xlen(`chat:room:${ROOM}:messages`);
+      const before = await redis.xlen(chatStreamKey(ROOM));
 
       actor.emit('sendMessage', {
         roomId: ROOM,
@@ -554,7 +555,7 @@ describe('Saved chat events over HTTP and Socket.IO', () => {
         isMine: true,
       });
       expect(await peer).toEqual({ ...ownMessage, isMine: false });
-      expect(await redis.xlen(`chat:room:${ROOM}:messages`)).toBe(before + 1);
+      expect(await redis.xlen(chatStreamKey(ROOM))).toBe(before + 1);
       await drainEvents();
       expect(events.get(outsider)).toEqual([]);
     },

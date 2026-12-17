@@ -107,10 +107,44 @@ describe('ChatService image metadata', () => {
     expect(url.searchParams.getAll('imageIds')).toEqual(['12', '11', '12']);
     expect(publish).toHaveBeenCalledTimes(1);
     expect(publish).toHaveBeenCalledWith(
-      'chat:room:42:messages',
-      expect.objectContaining({ imageIds: '[12,11,12]', messageType: 'IMAGE' }),
+      'chat:messages:10',
+      expect.objectContaining({
+        roomId: '42',
+        imageIds: '[12,11,12]',
+        messageType: 'IMAGE',
+      }),
     );
   });
+
+  it.each([
+    [1, 'chat:messages:1'],
+    [16, 'chat:messages:0'],
+    [17, 'chat:messages:1'],
+    [31, 'chat:messages:15'],
+    [32, 'chat:messages:0'],
+    [99, 'chat:messages:3'],
+  ])(
+    'publishes room %i to partition stream key %s with roomId in payload',
+    async (roomId, expectedKey) => {
+      body = undefined;
+      await service.sendMessage(
+        {
+          roomId,
+          content: 'hi',
+          messageType: MessageType.TEXT,
+          imageIds: [],
+        },
+        9,
+        'sender',
+        'Bearer test',
+      );
+
+      expect(publish).toHaveBeenCalledWith(
+        expectedKey,
+        expect.objectContaining({ roomId: String(roomId) }),
+      );
+    },
+  );
 
   it('restores request order when metadata arrives in another order', async () => {
     body = { images: [images[1], images[0], images[2]] };

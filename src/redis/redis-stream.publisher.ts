@@ -13,6 +13,24 @@ import { recordSpanError } from '../telemetry/span-privacy';
 // 전역 전파기는 baggage 도 싣는다. 스트림 레코드에는 traceparent/tracestate 만 넣는다.
 const traceContext = new W3CTraceContextPropagator();
 
+/** 채팅 메시지 Redis Stream 고정 파티션 개수. Gwangsan-Server 컨슈머와 동일해야 한다. */
+export const CHAT_STREAM_PARTITION_COUNT = 16;
+
+/**
+ * 파티션당 근사 최대 길이(MAXLEN ~).
+ * 방별 10,000에서 16개 공유 파티션으로 바뀌었으므로, 컨슈머 일시 지연·특정 방 폭주 시
+ * 같은 파티션의 미소비 메시지가 밀려나지 않도록 50,000으로 상향한다.
+ * (최대 16 × 50,000 = 800,000건, 레코드당 ~300~500B 기준 최악 약 240~400MB)
+ */
+export const CHAT_STREAM_MAXLEN = 50000;
+
+export function chatStreamKey(roomId: number): string {
+  const partition =
+    ((roomId % CHAT_STREAM_PARTITION_COUNT) + CHAT_STREAM_PARTITION_COUNT) %
+    CHAT_STREAM_PARTITION_COUNT;
+  return `chat:messages:${partition}`;
+}
+
 @Injectable()
 export class RedisStreamPublisher {
   constructor(
@@ -36,8 +54,8 @@ export class RedisStreamPublisher {
           'messaging.system': 'redis',
           'messaging.operation.type': 'send',
           'messaging.operation.name': 'xadd',
-          // 방 번호가 든 실제 키 대신 템플릿만 남긴다.
-          'messaging.destination.template': 'chat:room:{roomId}:messages',
+          // 파티션 번호가 든 실제 키 대신 템플릿만 남긴다.
+          'messaging.destination.template': 'chat:messages:{partition}',
         },
       },
       async (span) => {
@@ -49,7 +67,7 @@ export class RedisStreamPublisher {
             streamKey,
             'MAXLEN',
             '~',
-            '10000',
+            String(CHAT_STREAM_MAXLEN),
             '*',
             ...Object.entries({ ...fields, ...carrier }).flat(),
           )) as string;

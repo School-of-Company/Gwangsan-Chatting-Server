@@ -7,6 +7,7 @@ import * as path from 'path';
 import * as request from 'supertest';
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
+import { chatStreamKey } from '../src/redis/redis-stream.publisher';
 import {
   GenericContainer,
   StartedTestContainer,
@@ -237,11 +238,10 @@ describe('Cross-Service observability E2E (Socket.IO → Redis Stream → Spring
   }
 
   async function streamRecord(roomId: number, messageId: string) {
-    const entries = (await redis.xrange(
-      `chat:room:${roomId}:messages`,
-      '-',
-      '+',
-    )) as [string, string[]][];
+    const entries = (await redis.xrange(chatStreamKey(roomId), '-', '+')) as [
+      string,
+      string[],
+    ][];
     for (const [id, kv] of entries) {
       const f: Record<string, string> = {};
       for (let i = 0; i < kv.length; i += 2) f[kv[i]] = kv[i + 1];
@@ -252,7 +252,7 @@ describe('Cross-Service observability E2E (Socket.IO → Redis Stream → Spring
 
   async function pendingIds(roomId: number): Promise<string[]> {
     const p = (await redis.xpending(
-      `chat:room:${roomId}:messages`,
+      chatStreamKey(roomId),
       GROUP,
       '-',
       '+',
@@ -435,7 +435,7 @@ describe('Cross-Service observability E2E (Socket.IO → Redis Stream → Spring
       ...extra,
     };
     await redis.xadd(
-      `chat:room:${roomId}:messages`,
+      chatStreamKey(roomId),
       '*',
       ...Object.entries(fields).flat(),
     );
@@ -903,7 +903,7 @@ describe('Cross-Service observability E2E (Socket.IO → Redis Stream → Spring
     const body = canary('malformed');
     const id = String(Date.now());
     await redis.xadd(
-      'chat:room:1:messages',
+      chatStreamKey(1),
       '*',
       'messageId',
       id,
@@ -1177,7 +1177,7 @@ describe('Cross-Service observability E2E (Socket.IO → Redis Stream → Spring
     const socket = await connect(`cross-${RUN}-1`, 1);
     // 다른(죽은) 소비자에게 전달됐지만 ACK 되지 않은 항목
     const foreign = traceparent();
-    const foreignKey = 'chat:room:4:messages';
+    const foreignKey = chatStreamKey(4);
     await redis
       .xgroup('CREATE', foreignKey, GROUP, '$', 'MKSTREAM')
       .catch(() => undefined);

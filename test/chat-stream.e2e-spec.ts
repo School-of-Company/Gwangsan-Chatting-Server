@@ -10,6 +10,7 @@ import { AddressInfo } from 'net';
 import { SpanKind } from '@opentelemetry/api';
 import { AppModule } from '../src/app.module';
 import { authCacheKey } from '../src/auth/auth.service';
+import { chatStreamKey } from '../src/redis/redis-stream.publisher';
 import { MetricsService } from '../src/telemetry/metrics.service';
 import { installInMemoryTracing } from '../src/telemetry/in-memory-tracing.helper-spec';
 
@@ -144,7 +145,7 @@ describe('Chat Stream E2E', () => {
     const memberId = 1;
     const nickname = 'tester';
     const phoneNumber = 'test-phone-001';
-    const streamKey = `chat:room:${roomId}:messages`;
+    const streamKey = chatStreamKey(roomId);
     let socket: Socket;
     let token: string;
 
@@ -231,6 +232,7 @@ describe('Chat Stream E2E', () => {
       expect(fields.senderId).toBe(String(memberId));
       expect(fields.content).toBe('안녕하세요');
       expect(fields.messageType).toBe('TEXT');
+      expect(await redis.exists(`chat:room:${roomId}:messages`)).toBe(0);
     });
 
     it('기존 필드는 그대로 두고 traceparent 를 선택 필드로 덧붙인다', async () => {
@@ -349,7 +351,7 @@ describe('Chat Stream E2E', () => {
       receiver.disconnect();
       await redis.del(authCacheKey(senderToken));
       await redis.del(authCacheKey(receiverToken));
-      await redis.del(`chat:room:${roomId}:messages`);
+      await redis.del(chatStreamKey(roomId));
     });
 
     it('같은 방의 다른 클라이언트에게 receiveMessage가 전달된다', async () => {
@@ -411,7 +413,7 @@ describe('Chat Stream E2E', () => {
         imageResponse = { images };
         const ownEvent = nextEvent(sender, 'receiveMessage');
         const otherEvent = nextEvent(receiver, 'receiveMessage');
-        const before = await redis.xlen(`chat:room:${roomId}:messages`);
+        const before = await redis.xlen(chatStreamKey(roomId));
 
         sender.emit('sendMessage', {
           roomId,
@@ -433,11 +435,9 @@ describe('Chat Stream E2E', () => {
         expect(
           jwt.verify(sendableAuthorization?.slice(7) ?? '', JWT_SECRET),
         ).toMatchObject({ sub: phoneNumber });
-        expect(await redis.xlen(`chat:room:${roomId}:messages`)).toBe(
-          before + 1,
-        );
+        expect(await redis.xlen(chatStreamKey(roomId))).toBe(before + 1);
         const entries = await redis.xrevrange(
-          `chat:room:${roomId}:messages`,
+          chatStreamKey(roomId),
           '+',
           '-',
           'COUNT',
@@ -464,7 +464,7 @@ describe('Chat Stream E2E', () => {
       async (status, body) => {
         sendableStatus = status;
         imageResponse = body;
-        const before = await redis.xlen(`chat:room:${roomId}:messages`);
+        const before = await redis.xlen(chatStreamKey(roomId));
         const successes: unknown[] = [];
         const recordSuccess = (value: unknown) => successes.push(value);
         sender.on('receiveMessage', recordSuccess);
@@ -480,7 +480,7 @@ describe('Chat Stream E2E', () => {
             messageType: 'IMAGE',
           });
           expect(await error).toHaveProperty('message');
-          expect(await redis.xlen(`chat:room:${roomId}:messages`)).toBe(before);
+          expect(await redis.xlen(chatStreamKey(roomId))).toBe(before);
           expect(successes).toEqual([]);
         } finally {
           sender.off('receiveMessage', recordSuccess);
@@ -494,7 +494,7 @@ describe('Chat Stream E2E', () => {
     it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
       '유효하지 않은 이미지 ID %p는 발행되지 않는다',
       async (imageId) => {
-        const before = await redis.xlen(`chat:room:${roomId}:messages`);
+        const before = await redis.xlen(chatStreamKey(roomId));
         const error = nextEvent(sender, 'exception');
         sender.emit('sendMessage', {
           roomId,
@@ -502,7 +502,7 @@ describe('Chat Stream E2E', () => {
           messageType: 'IMAGE',
         });
         await error;
-        expect(await redis.xlen(`chat:room:${roomId}:messages`)).toBe(before);
+        expect(await redis.xlen(chatStreamKey(roomId))).toBe(before);
       },
     );
 
