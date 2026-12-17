@@ -1,5 +1,6 @@
 import {
   BeforeApplicationShutdown,
+  UnauthorizedException,
   UseInterceptors,
   UsePipes,
   ValidationPipe,
@@ -103,7 +104,18 @@ export class ChatGateway
     try {
       memberInfo = await this.authService.validateToken(token);
     } catch (error: unknown) {
-      next(error instanceof Error ? error : new Error('인증 실패'));
+      if (error instanceof UnauthorizedException) {
+        next(error);
+        return;
+      }
+      LoggingUtil.error(
+        'ChatGateway',
+        `토큰 검증 중 일시 오류: clientId=${socket.id}`,
+        error,
+      );
+      // 5xx·타임아웃·Redis 오류는 socket.io v4가 next(err) 시 자동 재연결하지 않으므로 연결을 끊어 백오프 재연결을 유도한다.
+      socket.conn.close();
+      next();
       return;
     }
 
@@ -198,7 +210,8 @@ export class ChatGateway
           ? lastError
           : new Error('방 ID 조회 시간 예산 초과');
       }
-      if (!this.roomIdsCircuitBreaker.tryAcquire()) {
+      const generation = this.roomIdsCircuitBreaker.tryAcquire();
+      if (generation === null) {
         throw new CircuitOpenError();
       }
       const timeoutMs = Math.min(ROOM_JOIN_ATTEMPT_TIMEOUT_MS, remaining);
@@ -207,15 +220,15 @@ export class ChatGateway
           token,
           timeoutMs,
         );
-        this.roomIdsCircuitBreaker.onSuccess();
+        this.roomIdsCircuitBreaker.onSuccess(generation);
         return roomIds;
       } catch (error) {
         lastError = error;
         if (this.isClientError(error)) {
-          this.roomIdsCircuitBreaker.onClientError();
+          this.roomIdsCircuitBreaker.onClientError(generation);
           throw error;
         }
-        this.roomIdsCircuitBreaker.onTransientFailure();
+        this.roomIdsCircuitBreaker.onTransientFailure(generation);
         if (
           attempt === ROOM_JOIN_MAX_ATTEMPTS ||
           this.roomIdsCircuitBreaker.isOpen() ||

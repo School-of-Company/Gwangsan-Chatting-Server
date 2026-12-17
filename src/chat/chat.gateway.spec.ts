@@ -1,3 +1,7 @@
+import {
+  InternalServerErrorException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { createServer } from 'node:http';
 import { AddressInfo } from 'node:net';
@@ -262,7 +266,7 @@ describe('ChatGateway', () => {
       expect(socket.join).not.toHaveBeenCalled();
     });
 
-    it('토큰이 없거나 인증 실패면 next(err) 로 연결을 거부한다', async () => {
+    it('토큰이 없거나 UnauthorizedException 이면 next(err) 로 연결을 거부한다', async () => {
       const middleware = initMiddleware();
 
       const noTokenErr = await runMiddleware(
@@ -272,14 +276,32 @@ describe('ChatGateway', () => {
       expect(noTokenErr).toBeInstanceOf(Error);
 
       mockAuthService.validateToken.mockRejectedValueOnce(
-        new Error('유효하지 않은 토큰'),
+        new UnauthorizedException('유효하지 않은 토큰입니다.'),
       );
-      const invalidErr = await runMiddleware(
-        middleware,
-        makeHandshakeSocket('bad'),
-      );
-      expect(invalidErr?.message).toBe('유효하지 않은 토큰');
+      const socket = makeHandshakeSocket('bad');
+      const invalidErr = await runMiddleware(middleware, socket);
+      expect(invalidErr).toBeInstanceOf(UnauthorizedException);
+      expect(invalidErr?.message).toBe('유효하지 않은 토큰입니다.');
+      expect(socket.conn.close).not.toHaveBeenCalled();
     });
+
+    it.each([
+      new InternalServerErrorException('서버 내부 오류가 발생했습니다.'),
+      new Error('redis connection closed'),
+    ])(
+      'validateToken 일시 오류(%p)는 next(err) 대신 전송을 끊어 자동 재연결하게 한다',
+      async (transientError) => {
+        const middleware = initMiddleware();
+        mockAuthService.validateToken.mockRejectedValueOnce(transientError);
+        const socket = makeHandshakeSocket('Bearer valid');
+
+        const err = await runMiddleware(middleware, socket);
+
+        expect(err).toBeUndefined();
+        expect(socket.conn.close).toHaveBeenCalledTimes(1);
+        expect(mockChatService.fetchJoinedRoomIds).not.toHaveBeenCalled();
+      },
+    );
 
     it('종료(드레인) 중 들어온 새 연결은 전송을 끊어 막는다', async () => {
       const middleware = initMiddleware();

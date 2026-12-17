@@ -30,6 +30,7 @@ export class RoomIdsCircuitBreaker {
   private readonly now: () => number;
 
   private state: 'closed' | 'open' | 'half-open' = 'closed';
+  private generation = 0;
   private consecutiveFailures = 0;
   private openCount = 0;
   private openedUntil = 0;
@@ -43,36 +44,47 @@ export class RoomIdsCircuitBreaker {
     this.now = options.now ?? (() => Date.now());
   }
 
-  /** 호출 허용 여부. 냉각 만료 시 정확히 1건만 half-open 시험 호출로 통과시킨다. */
-  tryAcquire(): boolean {
+  /** 호출 허용 시 현재 세대(generation)를 반환하고, 차단 시 null 을 반환한다. */
+  tryAcquire(): number | null {
     if (this.state === 'closed') {
-      return true;
+      return this.generation;
     }
     if (this.state === 'open') {
       if (this.now() < this.openedUntil) {
-        return false;
+        return null;
       }
       this.state = 'half-open';
+      this.generation += 1;
       this.probeInFlight = true;
-      return true;
+      return this.generation;
     }
     // half-open: 이미 시험 호출 1건이 진행 중이면 나머지는 차단한다.
     if (this.probeInFlight) {
-      return false;
+      return null;
     }
     this.probeInFlight = true;
-    return true;
+    return this.generation;
   }
 
-  onSuccess(): void {
+  onSuccess(generation: number): void {
+    if (generation !== this.generation) {
+      return;
+    }
+    const wasNotClosed = this.state !== 'closed';
     this.state = 'closed';
     this.consecutiveFailures = 0;
     this.openCount = 0;
     this.openedUntil = 0;
     this.probeInFlight = false;
+    if (wasNotClosed) {
+      this.generation += 1;
+    }
   }
 
-  onTransientFailure(): void {
+  onTransientFailure(generation: number): void {
+    if (generation !== this.generation) {
+      return;
+    }
     if (this.state === 'half-open') {
       this.probeInFlight = false;
       this.openCount += 1;
@@ -87,9 +99,12 @@ export class RoomIdsCircuitBreaker {
   }
 
   /** 4xx 는 Spring 장애가 아니므로 실패로 누적하지 않는다. 시험 호출이었다면 응답을 받았으므로 닫는다. */
-  onClientError(): void {
+  onClientError(generation: number): void {
+    if (generation !== this.generation) {
+      return;
+    }
     if (this.state === 'half-open') {
-      this.onSuccess();
+      this.onSuccess(generation);
     }
   }
 
@@ -99,6 +114,7 @@ export class RoomIdsCircuitBreaker {
 
   private openWithBackoff(): void {
     this.state = 'open';
+    this.generation += 1;
     const cooldownMs = Math.min(
       this.maxCooldownMs,
       this.baseCooldownMs * 2 ** (this.openCount - 1),
