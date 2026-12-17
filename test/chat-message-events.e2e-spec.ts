@@ -156,14 +156,8 @@ describe('Saved chat events over HTTP and Socket.IO', () => {
             nickname: memberId === 1 ? 'actor' : 'other',
           }),
         );
-      } else if (path === '/api/chat/rooms') {
-        res.end(
-          JSON.stringify(
-            (memberId === 3 ? outsiderRooms : [ROOM]).map((roomId) => ({
-              roomId,
-            })),
-          ),
-        );
+      } else if (path === '/api/chat/rooms/ids') {
+        res.end(JSON.stringify(memberId === 3 ? outsiderRooms : [ROOM]));
       } else if (
         path.startsWith(`/api/chat/room/${ROOM}/sendable`) &&
         memberId !== 3

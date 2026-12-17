@@ -41,9 +41,9 @@ describe('Chat Stream E2E', () => {
     springStub = http.createServer((req, res) => {
       res.setHeader('Connection', 'close');
       const url = req.url ?? '';
-      if (url.startsWith('/api/chat/rooms')) {
+      if (url === '/api/chat/rooms/ids') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify([77, 88, 99].map((roomId) => ({ roomId }))));
+        res.end(JSON.stringify([77, 88, 99]));
         return;
       }
       if (/^\/api\/chat\/room\/\d+\/sendable/.test(url)) {
