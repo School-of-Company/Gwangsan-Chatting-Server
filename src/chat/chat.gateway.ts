@@ -30,7 +30,15 @@ import {
   toEventLabel,
   traceSocketEvent,
 } from '../telemetry/socket-event';
+import {
+  CircuitOpenError,
+  RoomIdsCircuitBreaker,
+} from './room-ids-circuit-breaker';
 
+// 앱 connect 타임아웃(15초)보다 짧게 미들웨어 전체 예산을 제한해 클라이언트가 먼저 포기하지 않게 한다.
+const ROOM_JOIN_BUDGET_MS = 8_000;
+const ROOM_JOIN_ATTEMPT_TIMEOUT_MS = 3_500;
+const ROOM_JOIN_MIN_ATTEMPT_MS = 1_000;
 const ROOM_JOIN_MAX_ATTEMPTS = 3;
 const ROOM_JOIN_RETRY_DELAY_MS = 200;
 
@@ -54,6 +62,7 @@ export class ChatGateway
 
   private isDraining = false;
   private readonly inFlightMessages = new Set<Promise<void>>();
+  private readonly roomIdsCircuitBreaker = new RoomIdsCircuitBreaker();
 
   constructor(
     private readonly chatService: ChatService,
@@ -83,6 +92,7 @@ export class ChatGateway
       return;
     }
 
+    const deadline = Date.now() + ROOM_JOIN_BUDGET_MS;
     const token = String(socket.handshake.auth.token ?? '');
     if (!token) {
       next(new Error('토큰을 찾을 수 없습니다'));
@@ -109,7 +119,7 @@ export class ChatGateway
 
     try {
       const joined = await traceSocketEvent(this.metrics, 'connect', () =>
-        this.joinMyRooms(socket, memberInfo.memberId, token),
+        this.joinMyRooms(socket, memberInfo.memberId, token, deadline),
       );
       if (!joined || this.isDraining || socket.conn.readyState !== 'open') {
         socket.conn.close();
@@ -126,7 +136,7 @@ export class ChatGateway
         next(error instanceof Error ? error : new Error('참여 방 조회 실패'));
         return;
       }
-      // 5xx·타임아웃·네트워크 오류는 socket.io v4가 next(err) 시 자동 재연결하지 않으므로 연결을 끊어 백오프 재연결을 유도한다.
+      // 5xx·타임아웃·네트워크 오류 및 서킷 오픈은 socket.io v4가 next(err) 시 자동 재연결하지 않으므로 연결을 끊어 백오프 재연결을 유도한다.
       socket.conn.close();
       next();
     }
@@ -152,8 +162,13 @@ export class ChatGateway
     socket: Socket,
     memberId: number,
     token: string,
+    deadline: number,
   ): Promise<boolean> {
-    const roomIds = await this.fetchJoinedRoomIdsWithRetry(socket, token);
+    const roomIds = await this.fetchJoinedRoomIdsWithRetry(
+      socket,
+      token,
+      deadline,
+    );
     if (this.isDraining || socket.conn.readyState !== 'open') {
       return false;
     }
@@ -173,22 +188,47 @@ export class ChatGateway
   private async fetchJoinedRoomIdsWithRetry(
     socket: Socket,
     token: string,
+    deadline: number,
   ): Promise<number[]> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= ROOM_JOIN_MAX_ATTEMPTS; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining < ROOM_JOIN_MIN_ATTEMPT_MS) {
+        throw lastError instanceof Error
+          ? lastError
+          : new Error('방 ID 조회 시간 예산 초과');
+      }
+      if (!this.roomIdsCircuitBreaker.tryAcquire()) {
+        throw new CircuitOpenError();
+      }
+      const timeoutMs = Math.min(ROOM_JOIN_ATTEMPT_TIMEOUT_MS, remaining);
       try {
-        return await this.chatService.fetchJoinedRoomIds(token);
+        const roomIds = await this.chatService.fetchJoinedRoomIds(
+          token,
+          timeoutMs,
+        );
+        this.roomIdsCircuitBreaker.onSuccess();
+        return roomIds;
       } catch (error) {
         lastError = error;
+        if (this.isClientError(error)) {
+          this.roomIdsCircuitBreaker.onClientError();
+          throw error;
+        }
+        this.roomIdsCircuitBreaker.onTransientFailure();
         if (
           attempt === ROOM_JOIN_MAX_ATTEMPTS ||
-          this.isClientError(error) ||
+          this.roomIdsCircuitBreaker.isOpen() ||
           this.isDraining ||
           socket.conn.readyState !== 'open'
         ) {
           throw error;
         }
-        await this.delay(ROOM_JOIN_RETRY_DELAY_MS * attempt);
+        const retryDelay = ROOM_JOIN_RETRY_DELAY_MS * attempt;
+        if (deadline - Date.now() - retryDelay < ROOM_JOIN_MIN_ATTEMPT_MS) {
+          throw error;
+        }
+        await this.delay(retryDelay);
         if (this.isDraining || socket.conn.readyState !== 'open') {
           throw error;
         }
@@ -248,12 +288,17 @@ export class ChatGateway
     if (!Number.isSafeInteger(id) || id < 1) {
       throw new WsException('유효하지 않은 roomId입니다');
     }
+    const roomKey = `roomId=${id}`;
+    // 미들웨어에서 이미 참여 확인 후 입장시킨 방이면 중복 Spring 검증을 생략한다.
+    if (client.rooms?.has(roomKey)) {
+      return;
+    }
     const { token } = client.data as ClientData;
     const roomIds = await this.chatService.fetchJoinedRoomIds(token);
     if (!roomIds.includes(id)) {
       throw new WsException('참여 중인 채팅방이 아닙니다');
     }
-    await client.join(`roomId=${id}`);
+    await client.join(roomKey);
     LoggingUtil.log(
       'ChatGateway',
       `클라이언트 방 참여: clientId=${client.id}, roomId=${id}`,

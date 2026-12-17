@@ -158,7 +158,13 @@ describe('ChatGateway', () => {
       expect(err).toBeUndefined();
       expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledWith(
         'Bearer t',
+        expect.any(Number),
       );
+      const passedTimeout = (
+        mockChatService.fetchJoinedRoomIds.mock.calls as [string, number][]
+      )[0][1];
+      expect(passedTimeout).toBeLessThanOrEqual(3_500);
+      expect(passedTimeout).toBeGreaterThanOrEqual(1_000);
       expect(order).toEqual([
         'join:memberId=9',
         'join:roomId=3',
@@ -287,6 +293,63 @@ describe('ChatGateway', () => {
       expect(mockAuthService.validateToken).not.toHaveBeenCalled();
       expect(mockChatService.fetchJoinedRoomIds).not.toHaveBeenCalled();
     });
+
+    it('남은 미들웨어 시간 예산이 1회 시도 최소치에 모자라면 추가 재시도 없이 중단한다', async () => {
+      const middleware = initMiddleware();
+      let now = 10_000;
+      const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        mockChatService.fetchJoinedRoomIds.mockImplementation(() => {
+          // 각 시도가 3.5초 타임아웃으로 끝났다고 가정 -> 2회(7초) + 대기 후 남은 예산 < 1초
+          now += 3_500;
+          return Promise.reject(new Error('timeout'));
+        });
+        const socket = makeHandshakeSocket();
+
+        const err = await runMiddleware(middleware, socket);
+
+        expect(err).toBeUndefined();
+        expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(2);
+        expect(socket.conn.close).toHaveBeenCalledTimes(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('연속 일시 실패로 서킷이 열리면 냉각 동안 Spring 호출 없이 바로 연결을 끊고, 냉각 후 1건 시험 성공 시 닫는다', async () => {
+      const middleware = initMiddleware();
+      let now = 100_000;
+      const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        mockChatService.fetchJoinedRoomIds.mockRejectedValue(
+          new Error('spring 503'),
+        );
+
+        // 첫 연결 3회 실패 + 두 번째 연결 2회 실패 = 연속 5회 실패로 서킷 오픈
+        await runMiddleware(middleware, makeHandshakeSocket());
+        await runMiddleware(middleware, makeHandshakeSocket());
+        expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(5);
+
+        // 냉각(1초) 중 들어온 연결은 Spring 을 부르지 않고 바로 전송 종료
+        const blockedSocket = makeHandshakeSocket();
+        const blockedErr = await runMiddleware(middleware, blockedSocket);
+        expect(blockedErr).toBeUndefined();
+        expect(blockedSocket.conn.close).toHaveBeenCalledTimes(1);
+        expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(5);
+
+        // 냉각 만료 후 시험 호출 1건 성공 -> 서킷 닫힘
+        now += 1_000;
+        mockChatService.fetchJoinedRoomIds.mockResolvedValue([7]);
+        const probeSocket = makeHandshakeSocket();
+        const probeErr = await runMiddleware(middleware, probeSocket);
+        expect(probeErr).toBeUndefined();
+        expect(probeSocket.conn.close).not.toHaveBeenCalled();
+        expect(probeSocket.join).toHaveBeenCalledWith('roomId=7');
+        expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(6);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
   });
 
   describe('handleConnection / handleDisconnect / handleJoinRoom', () => {
@@ -311,20 +374,29 @@ describe('ChatGateway', () => {
       expect(await eventCount('disconnect', 'success')).toBe(1);
     });
 
-    it('joinRoom 은 방 ID 목록에 포함된 방만 입장시킨다', async () => {
-      mockChatService.fetchJoinedRoomIds.mockResolvedValue([10, 20]);
+    it('joinRoom 은 이미 입장한 방이면 Spring 검증을 생략하고, 새 방만 검증해 입장시킨다', async () => {
+      mockChatService.fetchJoinedRoomIds.mockResolvedValue([10, 20, 30]);
       const client = {
         id: 'socket-1',
         data: { memberId: 9, nickname: '테스터', token: 'Bearer t' },
+        rooms: new Set(['socket-1', 'roomId=20']),
         join: jest.fn().mockResolvedValue(undefined),
       };
 
+      // 미들웨어가 이미 넣어둔 방(roomId=20) -> Spring 호출 없이 통과
       await gateway.handleJoinRoom(20, client as never);
+      expect(mockChatService.fetchJoinedRoomIds).not.toHaveBeenCalled();
+      expect(client.join).not.toHaveBeenCalled();
+
+      // 미들웨어 이후 새로 만든 방(roomId=30) -> Spring 검증 후 입장
+      await gateway.handleJoinRoom(30, client as never);
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(1);
       expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledWith(
         'Bearer t',
       );
-      expect(client.join).toHaveBeenCalledWith('roomId=20');
+      expect(client.join).toHaveBeenCalledWith('roomId=30');
 
+      // 참여하지 않은 방(roomId=99) -> 거부
       await expect(gateway.handleJoinRoom(99, client as never)).rejects.toThrow(
         WsException,
       );
@@ -460,6 +532,46 @@ describe('ChatGateway', () => {
       });
 
       expect(received).toBe('connect 직후 메시지');
+    });
+
+    it('이미 자동 입장한 방의 joinRoom 은 Spring 을 다시 부르지 않고, 새 방만 검증한다', async () => {
+      mockChatService.fetchJoinedRoomIds
+        .mockResolvedValueOnce([42])
+        .mockResolvedValueOnce([42, 99]);
+
+      const nsp = ioServer.of('/api/chat');
+      nsp.on('connection', (serverSocket) => {
+        serverSocket.on('joinRoom', (roomId: number, ack?: () => void) => {
+          void gateway.handleJoinRoom(roomId, serverSocket).then(() => ack?.());
+        });
+      });
+
+      const client = ioClient(`http://127.0.0.1:${port}/api/chat`, {
+        auth: { token: 'Bearer ok' },
+        transports: ['websocket'],
+        reconnection: false,
+      });
+      clients.push(client);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), 3000);
+        client.on('connect', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(1);
+
+      // 이미 미들웨어에서 들어간 방 42 -> Spring 호출 수 1회 유지
+      await new Promise<void>((resolve) =>
+        client.emit('joinRoom', 42, resolve),
+      );
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(1);
+
+      // 새로 만든 방 99 -> Spring 검증 1회 추가 (총 2회)
+      await new Promise<void>((resolve) =>
+        client.emit('joinRoom', 99, resolve),
+      );
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(2);
     });
 
     it('방 ID 조회가 모두 실패해 전송이 끊기면 클라이언트가 자동으로 재연결한다', async () => {
