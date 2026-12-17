@@ -33,9 +33,6 @@ import {
 
 const ROOM_JOIN_MAX_ATTEMPTS = 3;
 const ROOM_JOIN_RETRY_DELAY_MS = 200;
-export const DRAIN_BATCH_SIZE = 50;
-export const DRAIN_BATCH_INTERVAL_MS = 200;
-export const DRAIN_MAX_DURATION_MS = 10_000;
 
 interface ClientData {
   memberId: number;
@@ -124,7 +121,12 @@ export class ChatGateway
         `참여 방 자동 join 실패: clientId=${socket.id}`,
         error,
       );
-      // socket.io v4는 미들웨어 거부(next(err)) 시 자동 재연결하지 않으므로 연결을 끊어 백오프 재연결을 유도한다.
+      if (this.isClientError(error)) {
+        // 4xx는 같은 토큰으로 재시도해도 실패하므로 next(err)로 거부해 무한 재연결을 막는다.
+        next(error instanceof Error ? error : new Error('참여 방 조회 실패'));
+        return;
+      }
+      // 5xx·타임아웃·네트워크 오류는 socket.io v4가 next(err) 시 자동 재연결하지 않으므로 연결을 끊어 백오프 재연결을 유도한다.
       socket.conn.close();
       next();
     }
@@ -180,7 +182,7 @@ export class ChatGateway
         lastError = error;
         if (
           attempt === ROOM_JOIN_MAX_ATTEMPTS ||
-          this.isNonRetryableRoomIdsError(error) ||
+          this.isClientError(error) ||
           this.isDraining ||
           socket.conn.readyState !== 'open'
         ) {
@@ -195,7 +197,7 @@ export class ChatGateway
     throw lastError;
   }
 
-  private isNonRetryableRoomIdsError(error: unknown): boolean {
+  private isClientError(error: unknown): boolean {
     if (!axios.isAxiosError(error)) {
       return false;
     }
@@ -209,17 +211,13 @@ export class ChatGateway
 
   async beforeApplicationShutdown(): Promise<void> {
     this.isDraining = true;
-    await this.drainConnections();
+    this.closeAllConnections();
     if (this.inFlightMessages.size > 0) {
       await Promise.allSettled(this.inFlightMessages);
     }
   }
 
-  async drainConnections(
-    batchSize = DRAIN_BATCH_SIZE,
-    intervalMs = DRAIN_BATCH_INTERVAL_MS,
-    maxDurationMs = DRAIN_MAX_DURATION_MS,
-  ): Promise<void> {
+  private closeAllConnections(): void {
     if (!this.server) {
       return;
     }
@@ -227,29 +225,12 @@ export class ChatGateway
     if (sockets.length === 0) {
       return;
     }
-    const maxBatches =
-      intervalMs > 0
-        ? Math.max(1, Math.floor(maxDurationMs / intervalMs) + 1)
-        : 1;
-    const effectiveBatchSize = Math.max(
-      batchSize,
-      Math.ceil(sockets.length / maxBatches),
-    );
-    LoggingUtil.log(
-      'ChatGateway',
-      `소켓 드레인 시작: total=${sockets.length}, batchSize=${effectiveBatchSize}, intervalMs=${intervalMs}`,
-    );
-    for (let i = 0; i < sockets.length; i += effectiveBatchSize) {
-      const batch = sockets.slice(i, i + effectiveBatchSize);
-      for (const socket of batch) {
-        // disconnect() 는 io server disconnect 를 보내 자동 재연결을 막으므로 전송만 끊는다.
-        socket.conn.close();
-      }
-      if (i + effectiveBatchSize < sockets.length) {
-        await this.delay(intervalMs);
-      }
+    // 단일 인스턴스 stop → start 배포라 나눠 끊으면 공백만 늘어나므로 한 번에 끊고, 재연결 몰림은 경량 방 ID API와 클라이언트 백오프 무작위화로 감당한다.
+    LoggingUtil.log('ChatGateway', `소켓 일괄 종료: total=${sockets.length}`);
+    for (const socket of sockets) {
+      // disconnect() 는 io server disconnect 를 보내 자동 재연결을 막으므로 전송만 끊는다.
+      socket.conn.close();
     }
-    LoggingUtil.log('ChatGateway', '소켓 드레인 완료');
   }
 
   handleDisconnect(client: Socket) {

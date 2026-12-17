@@ -186,11 +186,22 @@ describe('ChatGateway', () => {
       expect(await eventCount('connect', 'success')).toBe(1);
     });
 
-    it('재시도 끝에도 조회가 실패하면 next(err) 대신 전송을 끊어 자동 재연결하게 한다', async () => {
+    it('5xx·네트워크 오류가 재시도 끝에도 실패하면 next(err) 대신 전송을 끊어 자동 재연결하게 한다', async () => {
       const middleware = initMiddleware();
-      mockChatService.fetchJoinedRoomIds.mockRejectedValue(
-        new Error('spring down'),
+      const err503 = new AxiosError(
+        'Service Unavailable',
+        'ERR_BAD_RESPONSE',
+        undefined,
+        undefined,
+        {
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: {},
+          config: {} as never,
+          data: {},
+        },
       );
+      mockChatService.fetchJoinedRoomIds.mockRejectedValue(err503);
       const socket = makeHandshakeSocket();
 
       const err = await runMiddleware(middleware, socket);
@@ -202,31 +213,34 @@ describe('ChatGateway', () => {
       expect(await eventCount('connect', 'error')).toBe(1);
     });
 
-    it('4xx 오류는 재시도하지 않고 즉시 전송을 끊는다', async () => {
-      const middleware = initMiddleware();
-      const err401 = new AxiosError(
-        'Unauthorized',
-        'ERR_BAD_REQUEST',
-        undefined,
-        undefined,
-        {
-          status: 401,
-          statusText: 'Unauthorized',
-          headers: {},
-          config: {} as never,
-          data: {},
-        },
-      );
-      mockChatService.fetchJoinedRoomIds.mockRejectedValue(err401);
-      const socket = makeHandshakeSocket();
+    it.each([401, 404])(
+      '4xx(%s) 오류는 재시도하지 않고 next(err) 로 거부한다',
+      async (status) => {
+        const middleware = initMiddleware();
+        const err4xx = new AxiosError(
+          `HTTP ${status}`,
+          'ERR_BAD_REQUEST',
+          undefined,
+          undefined,
+          {
+            status,
+            statusText: 'Client Error',
+            headers: {},
+            config: {} as never,
+            data: {},
+          },
+        );
+        mockChatService.fetchJoinedRoomIds.mockRejectedValue(err4xx);
+        const socket = makeHandshakeSocket();
 
-      const err = await runMiddleware(middleware, socket);
+        const err = await runMiddleware(middleware, socket);
 
-      expect(err).toBeUndefined();
-      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(1);
-      expect(socket.conn.close).toHaveBeenCalledTimes(1);
-      expect(await eventCount('connect', 'error')).toBe(1);
-    });
+        expect(err).toBe(err4xx);
+        expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(1);
+        expect(socket.conn.close).not.toHaveBeenCalled();
+        expect(await eventCount('connect', 'error')).toBe(1);
+      },
+    );
 
     it('조회 도중 연결이 끊기면 방에 join 하지 않는다', async () => {
       const middleware = initMiddleware();
@@ -317,22 +331,21 @@ describe('ChatGateway', () => {
     });
   });
 
-  describe('종료 드레인 (beforeApplicationShutdown / drainConnections)', () => {
-    it('기존 연결을 배치와 간격으로 나눠 전송만 끊는다', async () => {
-      const closedAt: number[] = [];
+  describe('종료 처리 (beforeApplicationShutdown)', () => {
+    it('기존 연결을 한 번에 전송만 끊는다(disconnect 미호출)', async () => {
       const sockets = new Map<string, unknown>();
       for (let i = 0; i < 5; i++) {
         sockets.set(`s-${i}`, {
           id: `s-${i}`,
           disconnect: jest.fn(),
           conn: {
-            close: jest.fn(() => closedAt.push(Date.now())),
+            close: jest.fn(),
           },
         });
       }
       gateway.server = { sockets } as never;
 
-      await gateway.drainConnections(2, 30, 5000);
+      await gateway.beforeApplicationShutdown();
 
       for (const socket of sockets.values() as Iterable<{
         disconnect: jest.Mock;
@@ -341,33 +354,6 @@ describe('ChatGateway', () => {
         expect(socket.conn.close).toHaveBeenCalledTimes(1);
         expect(socket.disconnect).not.toHaveBeenCalled();
       }
-      // 5개 소켓을 2개씩 3배치(간격 2회 × 30ms)로 끊는다.
-      expect(closedAt).toHaveLength(5);
-      expect(closedAt[2] - closedAt[0]).toBeGreaterThanOrEqual(20);
-      expect(closedAt[4] - closedAt[2]).toBeGreaterThanOrEqual(20);
-    });
-
-    it('연결이 많아도 최대 드레인 시간 안에 끝나도록 배치 크기를 키운다', async () => {
-      const sockets = new Map<string, unknown>();
-      for (let i = 0; i < 12; i++) {
-        sockets.set(`s-${i}`, {
-          id: `s-${i}`,
-          conn: { close: jest.fn() },
-        });
-      }
-      gateway.server = { sockets } as never;
-
-      const started = Date.now();
-      // intervalMs=20, maxDurationMs=40 -> maxBatches=3 -> effectiveBatchSize=4 (2회 대기 = ~40ms)
-      await gateway.drainConnections(2, 20, 40);
-      const elapsed = Date.now() - started;
-
-      for (const socket of sockets.values() as Iterable<{
-        conn: { close: jest.Mock };
-      }>) {
-        expect(socket.conn.close).toHaveBeenCalledTimes(1);
-      }
-      expect(elapsed).toBeLessThan(150);
     });
 
     it('진행 중인 sendMessage 가 끝날 때까지 beforeApplicationShutdown 이 기다린다', async () => {
@@ -512,6 +498,49 @@ describe('ChatGateway', () => {
       expect(
         mockChatService.fetchJoinedRoomIds.mock.calls.length,
       ).toBeGreaterThanOrEqual(4);
+    });
+
+    it('방 ID 조회가 4xx 로 실패하면 connect_error 로 거부되고 자동 재연결하지 않는다', async () => {
+      const err404 = new AxiosError(
+        'Not Found',
+        'ERR_BAD_REQUEST',
+        undefined,
+        undefined,
+        {
+          status: 404,
+          statusText: 'Not Found',
+          headers: {},
+          config: {} as never,
+          data: {},
+        },
+      );
+      mockChatService.fetchJoinedRoomIds.mockRejectedValue(err404);
+
+      const client = ioClient(`http://127.0.0.1:${port}/api/chat`, {
+        auth: { token: 'Bearer ok' },
+        transports: ['websocket'],
+        reconnection: true,
+        reconnectionDelay: 50,
+        reconnectionDelayMax: 100,
+      });
+      clients.push(client);
+
+      let connectErrors = 0;
+      const firstError = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), 3000);
+        client.on('connect_error', () => {
+          connectErrors += 1;
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+
+      await firstError;
+      // 자동 재연결이 켜져 있어도 미들웨어 거부(CONNECT_ERROR) 후에는 재시도하지 않는다.
+      await new Promise((r) => setTimeout(r, 250));
+      expect(connectErrors).toBe(1);
+      expect(mockChatService.fetchJoinedRoomIds).toHaveBeenCalledTimes(1);
+      expect(client.connected).toBe(false);
     });
   });
 
