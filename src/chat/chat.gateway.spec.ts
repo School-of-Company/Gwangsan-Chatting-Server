@@ -6,6 +6,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { createServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { AxiosError } from 'axios';
+import * as jwt from 'jsonwebtoken';
 import { Server as IoServer } from 'socket.io';
 import { io as ioClient, Socket as ClientSocket } from 'socket.io-client';
 import { ChatGateway } from './chat.gateway';
@@ -402,6 +403,43 @@ describe('ChatGateway', () => {
       listener('sendMessage');
 
       expect(await eventCount('other', 'ignored')).toBe(1);
+    });
+
+    describe('토큰 만료 시 연결 종료', () => {
+      const makeClient = (expiresInSeconds: number) => {
+        const token = jwt.sign({ sub: '1' }, 'secret', {
+          expiresIn: expiresInSeconds,
+        });
+        return {
+          id: 'socket-exp',
+          data: { memberId: 9, nickname: '테스터', token: `Bearer ${token}` },
+          onAny: jest.fn(),
+          conn: { close: jest.fn() },
+        };
+      };
+
+      beforeEach(() => jest.useFakeTimers());
+      afterEach(() => jest.useRealTimers());
+
+      it('토큰 exp 가 지나면 전송을 끊는다', () => {
+        const client = makeClient(60);
+
+        gateway.handleConnection(client as never);
+        jest.advanceTimersByTime(58_000);
+        expect(client.conn.close).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(3_000);
+        expect(client.conn.close).toHaveBeenCalledTimes(1);
+      });
+
+      it('만료 전에 연결이 끊기면 타이머를 정리한다', () => {
+        const client = makeClient(60);
+
+        gateway.handleConnection(client as never);
+        gateway.handleDisconnect(client as never);
+        jest.advanceTimersByTime(120_000);
+
+        expect(client.conn.close).not.toHaveBeenCalled();
+      });
     });
 
     it('연결 해제를 집계한다', async () => {
