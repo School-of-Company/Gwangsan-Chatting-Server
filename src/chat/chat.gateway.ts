@@ -26,6 +26,7 @@ import { MessageType } from './dto/message-type.enum';
 import { LoggingUtil } from '../common/logging.util';
 import { ChatNotificationService } from './chat-notification.service';
 import { MetricsService } from '../telemetry/metrics.service';
+import { CORS_ORIGINS } from '../common/cors.config';
 import {
   markSocketEventFailed,
   SocketEventInterceptor,
@@ -52,11 +53,11 @@ interface ClientData {
   token: string;
 }
 
-@UsePipes(new ValidationPipe({ transform: true }))
+@UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
 @UseInterceptors(SocketEventInterceptor)
 // 메시지 본문 1000자와 이미지 ID 10개를 담고도 남는 크기. 기본값 1MB 는 너무 크다.
 @WebSocketGateway({
-  cors: true,
+  cors: { origin: CORS_ORIGINS },
   namespace: '/api/chat',
   maxHttpBufferSize: 64 * 1024,
 })

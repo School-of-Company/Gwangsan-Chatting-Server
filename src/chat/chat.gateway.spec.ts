@@ -18,6 +18,10 @@ import { WsException } from '@nestjs/websockets';
 import { GATEWAY_OPTIONS } from '@nestjs/websockets/constants';
 import { MetricsService } from '../telemetry/metrics.service';
 import { traceSocketEvent } from '../telemetry/socket-event';
+import { CORS_ORIGINS } from '../common/cors.config';
+import { PIPES_METADATA } from '@nestjs/common/constants';
+import { PipeTransform } from '@nestjs/common';
+import { ChatMessageRequest } from './dto/chat-message-request.dto';
 
 const mockChatService = {
   sendMessage: jest.fn(),
@@ -78,7 +82,30 @@ describe('ChatGateway', () => {
     const options = () =>
       Reflect.getMetadata(GATEWAY_OPTIONS, ChatGateway) as {
         maxHttpBufferSize?: number;
+        cors?: unknown;
       };
+
+    it('HTTP 와 같은 허용 출처 목록만 받는다', () => {
+      expect(options().cors).toEqual({ origin: CORS_ORIGINS });
+    });
+
+    it('메시지 본문에서 정의되지 않은 필드를 버린다', async () => {
+      const [pipe] = Reflect.getMetadata(PIPES_METADATA, ChatGateway) as [
+        PipeTransform,
+      ];
+      const result = (await pipe.transform(
+        {
+          roomId: 1,
+          content: 'hi',
+          messageType: MessageType.TEXT,
+          extra: 'x',
+        },
+        { type: 'body', metatype: ChatMessageRequest },
+      )) as Record<string, unknown>;
+
+      expect(result).toBeInstanceOf(ChatMessageRequest);
+      expect(result.extra).toBeUndefined();
+    });
 
     it('수신 패킷 크기 상한을 기본값(1MB)보다 낮게 둔다', () => {
       expect(options().maxHttpBufferSize).toBeGreaterThan(0);
