@@ -17,6 +17,7 @@ import {
   WsException,
 } from '@nestjs/websockets';
 import axios from 'axios';
+import * as jwt from 'jsonwebtoken';
 import { Namespace, Socket } from 'socket.io';
 import { ChatService } from './chat.service';
 import { AuthService } from '../auth/auth.service';
@@ -25,6 +26,7 @@ import { MessageType } from './dto/message-type.enum';
 import { LoggingUtil } from '../common/logging.util';
 import { ChatNotificationService } from './chat-notification.service';
 import { MetricsService } from '../telemetry/metrics.service';
+import { CORS_ORIGINS } from '../common/cors.config';
 import {
   markSocketEventFailed,
   SocketEventInterceptor,
@@ -42,6 +44,8 @@ const ROOM_JOIN_ATTEMPT_TIMEOUT_MS = 3_500;
 const ROOM_JOIN_MIN_ATTEMPT_MS = 1_000;
 const ROOM_JOIN_MAX_ATTEMPTS = 3;
 const ROOM_JOIN_RETRY_DELAY_MS = 200;
+// setTimeout 이 받는 최대 지연. 넘기면 바로 실행된다.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 interface ClientData {
   memberId: number;
@@ -49,9 +53,14 @@ interface ClientData {
   token: string;
 }
 
-@UsePipes(new ValidationPipe({ transform: true }))
+@UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
 @UseInterceptors(SocketEventInterceptor)
-@WebSocketGateway({ cors: true, namespace: '/api/chat' })
+// 메시지 본문 4000자(이스케이프돼도 약 24KB)와 이미지 ID 10개를 담고도 남는 크기. 기본값 1MB 는 너무 크다.
+@WebSocketGateway({
+  cors: { origin: CORS_ORIGINS },
+  namespace: '/api/chat',
+  maxHttpBufferSize: 64 * 1024,
+})
 export class ChatGateway
   implements
     OnGatewayInit,
@@ -64,6 +73,7 @@ export class ChatGateway
   private isDraining = false;
   private readonly inFlightMessages = new Set<Promise<void>>();
   private readonly roomIdsCircuitBreaker = new RoomIdsCircuitBreaker();
+  private readonly expiryTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(
     private readonly chatService: ChatService,
@@ -161,7 +171,36 @@ export class ChatGateway
         this.metrics.recordEvent('other', 'ignored');
       }
     });
+    this.scheduleTokenExpiry(client);
     LoggingUtil.log('ChatGateway', `클라이언트 연결 성공: ${client.id}`);
+  }
+
+  /**
+   * 인증은 핸드셰이크 때 한 번만 하므로, 토큰이 만료되면 전송을 끊는다.
+   * 앱은 자동 재연결하면서 새 토큰으로 다시 인증한다.
+   */
+  private scheduleTokenExpiry(client: Socket): void {
+    const token = (client.data as ClientData | undefined)?.token;
+    if (!token) {
+      return;
+    }
+    const decoded = jwt.decode(token.replace(/^Bearer\s+/i, ''));
+    const exp =
+      decoded && typeof decoded === 'object' ? decoded.exp : undefined;
+    if (typeof exp !== 'number') {
+      return;
+    }
+    const delay = Math.min(
+      Math.max(exp * 1000 - Date.now(), 0),
+      MAX_TIMER_DELAY_MS,
+    );
+    const timer = setTimeout(() => {
+      this.expiryTimers.delete(client.id);
+      LoggingUtil.log('ChatGateway', `토큰 만료로 연결 종료: ${client.id}`);
+      client.conn.close();
+    }, delay);
+    timer.unref();
+    this.expiryTimers.set(client.id, timer);
   }
 
   /**
@@ -287,6 +326,8 @@ export class ChatGateway
   }
 
   handleDisconnect(client: Socket) {
+    clearTimeout(this.expiryTimers.get(client.id));
+    this.expiryTimers.delete(client.id);
     this.metrics.recordEvent('disconnect', 'success');
     LoggingUtil.log('ChatGateway', `클라이언트 연결 해제: ${client.id}`);
   }

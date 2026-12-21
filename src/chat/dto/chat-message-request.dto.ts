@@ -1,4 +1,5 @@
 import {
+  ArrayMaxSize,
   IsArray,
   IsEnum,
   IsInt,
@@ -7,6 +8,7 @@ import {
   Length,
   Min,
   Max,
+  MaxLength,
 } from 'class-validator';
 import { MessageType } from './message-type.enum';
 
@@ -18,10 +20,13 @@ export class ChatMessageRequest {
 
   @IsString()
   @IsOptional()
+  @MaxLength(4000)
   content: string | null;
 
+  /** 앱은 한 번에 5장까지 보낸다. */
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(10)
   @IsInt({ each: true })
   @Min(1, { each: true })
   @Max(Number.MAX_SAFE_INTEGER, { each: true })
