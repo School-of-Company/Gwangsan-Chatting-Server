@@ -345,12 +345,12 @@ describe('ChatService image metadata', () => {
   );
 
   describe('request limits', () => {
-    it('rejects content longer than 1000 characters', async () => {
+    it('rejects content longer than 4000 characters', async () => {
       const ok = Object.assign(new ChatMessageRequest(), message, {
-        content: 'x'.repeat(1000),
+        content: 'x'.repeat(4000),
       });
       const tooLong = Object.assign(new ChatMessageRequest(), message, {
-        content: 'x'.repeat(1001),
+        content: 'x'.repeat(4001),
       });
       expect(await validate(ok)).toEqual([]);
       expect(

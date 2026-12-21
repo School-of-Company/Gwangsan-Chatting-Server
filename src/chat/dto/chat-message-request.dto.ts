@@ -20,7 +20,7 @@ export class ChatMessageRequest {
 
   @IsString()
   @IsOptional()
-  @MaxLength(1000)
+  @MaxLength(4000)
   content: string | null;
 
   /** 앱은 한 번에 5장까지 보낸다. */

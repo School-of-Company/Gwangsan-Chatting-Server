@@ -55,7 +55,7 @@ interface ClientData {
 
 @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
 @UseInterceptors(SocketEventInterceptor)
-// 메시지 본문 1000자와 이미지 ID 10개를 담고도 남는 크기. 기본값 1MB 는 너무 크다.
+// 메시지 본문 4000자(이스케이프돼도 약 24KB)와 이미지 ID 10개를 담고도 남는 크기. 기본값 1MB 는 너무 크다.
 @WebSocketGateway({
   cors: { origin: CORS_ORIGINS },
   namespace: '/api/chat',
