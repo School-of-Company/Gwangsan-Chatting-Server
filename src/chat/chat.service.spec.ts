@@ -18,7 +18,13 @@ describe('ChatService image metadata', () => {
   let authorization: string | undefined;
   const publish = jest.fn().mockResolvedValue('1-0');
   const store = new Map<string, string>();
+  const counters = new Map<string, number>();
   const redis = {
+    incrementWithTtl: jest.fn((key: string) => {
+      const next = (counters.get(key) ?? 0) + 1;
+      counters.set(key, next);
+      return Promise.resolve(next);
+    }),
     setIfAbsent: jest.fn((key: string, value: string) => {
       if (store.has(key)) return Promise.resolve(false);
       store.set(key, value);
@@ -77,6 +83,7 @@ describe('ChatService image metadata', () => {
   beforeEach(() => {
     publish.mockClear();
     store.clear();
+    counters.clear();
     status = 200;
     stall = false;
     requestCount = 0;
@@ -336,6 +343,62 @@ describe('ChatService image metadata', () => {
       expect(errors.some((error) => error.property === 'imageIds')).toBe(true);
     },
   );
+
+  describe('request limits', () => {
+    it('rejects content longer than 1000 characters', async () => {
+      const ok = Object.assign(new ChatMessageRequest(), message, {
+        content: 'x'.repeat(1000),
+      });
+      const tooLong = Object.assign(new ChatMessageRequest(), message, {
+        content: 'x'.repeat(1001),
+      });
+      expect(await validate(ok)).toEqual([]);
+      expect(
+        (await validate(tooLong)).some((e) => e.property === 'content'),
+      ).toBe(true);
+    });
+
+    it('rejects more than 10 image IDs', async () => {
+      const ids = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+      const ok = Object.assign(new ChatMessageRequest(), message, {
+        imageIds: ids(10),
+      });
+      const tooMany = Object.assign(new ChatMessageRequest(), message, {
+        imageIds: ids(11),
+      });
+      expect(await validate(ok)).toEqual([]);
+      expect(
+        (await validate(tooMany)).some((e) => e.property === 'imageIds'),
+      ).toBe(true);
+    });
+
+    it('rejects messages over the per-member send rate without publishing', async () => {
+      body = undefined;
+      const text = {
+        ...message,
+        messageType: MessageType.TEXT,
+        content: 'hi',
+        imageIds: [],
+      };
+      for (let i = 0; i < 10; i++) {
+        await service.sendMessage(text, 9, 'sender', 'Bearer t');
+      }
+      requestCount = 0;
+
+      await expect(
+        service.sendMessage(text, 9, 'sender', 'Bearer t'),
+      ).rejects.toThrow('잠시 후 다시 시도해 주세요');
+      expect(publish).toHaveBeenCalledTimes(10);
+      expect(requestCount).toBe(0);
+      // 다른 회원은 영향을 받지 않는다.
+      await service.sendMessage(text, 10, 'other', 'Bearer t');
+      expect(publish).toHaveBeenCalledTimes(11);
+      expect(redis.incrementWithTtl).toHaveBeenCalledWith(
+        'chat:rate:9',
+        expect.any(Number),
+      );
+    });
+  });
 
   describe('fetchJoinedRoomIds', () => {
     it('GET /api/chat/rooms/ids 를 호출하고 유효한 방 ID 배열을 반환한다', async () => {

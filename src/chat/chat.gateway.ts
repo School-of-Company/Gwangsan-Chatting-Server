@@ -51,7 +51,12 @@ interface ClientData {
 
 @UsePipes(new ValidationPipe({ transform: true }))
 @UseInterceptors(SocketEventInterceptor)
-@WebSocketGateway({ cors: true, namespace: '/api/chat' })
+// 메시지 본문 1000자와 이미지 ID 10개를 담고도 남는 크기. 기본값 1MB 는 너무 크다.
+@WebSocketGateway({
+  cors: true,
+  namespace: '/api/chat',
+  maxHttpBufferSize: 64 * 1024,
+})
 export class ChatGateway
   implements
     OnGatewayInit,

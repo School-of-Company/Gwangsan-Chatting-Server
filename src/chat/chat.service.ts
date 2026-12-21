@@ -21,6 +21,9 @@ const SPRING_REQUEST_TIMEOUT_MS = 5000;
 const DEDUP_TTL_SECONDS = 60 * 60 * 24;
 // 발행이 끝나기 전 키 값. 이때 온 재전송에 성공을 주면 첫 발행이 실패할 경우 메시지가 사라진다.
 const DEDUP_PENDING = 'PENDING';
+// ponytail: 회원당 5초에 10건까지. 여러 기기 합산이며, 넘으면 Spring 호출 전에 거부한다.
+const SEND_RATE_LIMIT = 10;
+const SEND_RATE_WINDOW_SECONDS = 5;
 
 export interface SendMessageResult {
   response: ChatMessageResponseDto;
@@ -185,6 +188,16 @@ export class ChatService {
     nickname: string,
     token: string,
   ): Promise<SendMessageResult> {
+    const sentInWindow = await this.redisService.incrementWithTtl(
+      `chat:rate:${memberId}`,
+      SEND_RATE_WINDOW_SECONDS,
+    );
+    if (sentInWindow > SEND_RATE_LIMIT) {
+      throw new WsException(
+        '메시지를 너무 자주 보내고 있습니다. 잠시 후 다시 시도해 주세요.',
+      );
+    }
+
     const images = await this.assertSendable(
       message.roomId,
       token,

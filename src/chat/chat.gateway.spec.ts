@@ -14,6 +14,7 @@ import { AuthService } from '../auth/auth.service';
 import { ChatNotificationService } from './chat-notification.service';
 import { MessageType } from './dto/message-type.enum';
 import { WsException } from '@nestjs/websockets';
+import { GATEWAY_OPTIONS } from '@nestjs/websockets/constants';
 import { MetricsService } from '../telemetry/metrics.service';
 import { traceSocketEvent } from '../telemetry/socket-event';
 
@@ -70,6 +71,18 @@ describe('ChatGateway', () => {
 
   it('should be defined', () => {
     expect(gateway).toBeDefined();
+  });
+
+  describe('게이트웨이 옵션', () => {
+    const options = () =>
+      Reflect.getMetadata(GATEWAY_OPTIONS, ChatGateway) as {
+        maxHttpBufferSize?: number;
+      };
+
+    it('수신 패킷 크기 상한을 기본값(1MB)보다 낮게 둔다', () => {
+      expect(options().maxHttpBufferSize).toBeGreaterThan(0);
+      expect(options().maxHttpBufferSize).toBeLessThanOrEqual(64 * 1024);
+    });
   });
 
   describe('handleLeaveRoom', () => {
